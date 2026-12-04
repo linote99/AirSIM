@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="airsim_background">#000000</color>
+    <color name="airsim_accent">#0079FF</color>
+    <color name="airsim_blue">#0A84FF</color>
+</resources>
