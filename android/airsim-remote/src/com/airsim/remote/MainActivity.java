@@ -694,13 +694,51 @@ public final class MainActivity extends Activity {
         items.add(new Ui.SheetItem("删除这条记录", true, () -> {
             Ui.confirmDialog(this, "删除这条通话记录？",
                     "将删除 " + number + " 的这条通话记录。", "删除", () -> {
-                        callHistory.remove(record.optString("id", ""));
-                        lastRecentSignature = Integer.MIN_VALUE;
-                        refreshCalls();
-                        toast("已删除 " + number);
+                        String id = record.optString("id", "");
+                        if (id.startsWith("gw-")) {
+                            // 同步来的记录：网关日志和 APP 显示一起删。
+                            deleteGatewayCall(record, number);
+                        } else {
+                            callHistory.remove(id);
+                            lastRecentSignature = Integer.MIN_VALUE;
+                            refreshCalls();
+                            toast("已删除 " + number);
+                        }
                     });
         }));
         Ui.sheetDialog(this, number.isEmpty() ? "未知号码" : number, items);
+    }
+
+    /** 删一条同步来的通话记录：先删网关日志，再从 APP 里去掉。 */
+    private void deleteGatewayCall(JSONObject record, String number) {
+        long time = record.optLong("gw_t", 0);
+        RemoteHost host = hosts.active();
+        if (host == null || time <= 0) {
+            toast("删除失败");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                WebApi.deleteCall(host, time, number);
+            } catch (Exception failure) {
+                runOnUiThread(() -> toast("删除失败，请重试"));
+                return;
+            }
+            runOnUiThread(() -> {
+                if (gatewayCallRecords != null) {
+                    String id = record.optString("id", "");
+                    for (int index = 0; index < gatewayCallRecords.size(); index++) {
+                        if (id.equals(gatewayCallRecords.get(index).optString("id", ""))) {
+                            gatewayCallRecords.remove(index);
+                            break;
+                        }
+                    }
+                }
+                lastRecentSignature = Integer.MIN_VALUE;
+                refreshCalls();
+                toast("已删除 " + number);
+            });
+        }, "airsim-delete-call").start();
     }
 
     /** 新建联系人：输名字，保存到网关通讯录（和网页电话双向同步）。 */
@@ -1612,7 +1650,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) {
-            return "0.1.10";
+            return "0.1.11";
         }
     }
 

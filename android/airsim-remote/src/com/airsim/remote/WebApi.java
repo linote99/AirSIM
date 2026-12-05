@@ -75,6 +75,12 @@ public final class WebApi {
         post(host, "/api/calls/clear", new JSONObject());
     }
 
+    /** Deletes one entry from the gateway's call log (the web phone's history). */
+    public static void deleteCall(RemoteHost host, long time, String number) throws Exception {
+        post(host, "/api/calls/delete",
+                new JSONObject().put("t", time).put("num", number));
+    }
+
     /** The gateway's call log (/api/calls), mapped to the app's record
      *  shape so it merges with the local AirSIM history. */
     public static List<JSONObject> gatewayCalls(RemoteHost host) throws Exception {
@@ -93,6 +99,7 @@ public final class WebApi {
             long duration = Math.max(0, entry.optLong("dur", 0));
             JSONObject record = new JSONObject()
                     .put("id", "gw-" + time + "-" + number)
+                    .put("gw_t", time)
                     .put("direction", "in".equals(direction) ? "incoming" : "outgoing")
                     .put("number", number)
                     .put("missed", "missed".equals(result) || "voicemail".equals(result))

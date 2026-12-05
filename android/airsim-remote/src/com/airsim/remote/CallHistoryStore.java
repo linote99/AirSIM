@@ -16,7 +16,9 @@ public final class CallHistoryStore {
     private static final String FILE = "airsim_remote_calls";
     private static final String RECORDS = "records";
     private static final String CLEARED_AT = "cleared_at";
+    private static final String DELETED_IDS = "deleted_ids";
     private static final int MAX_RECORDS = 100;
+    private static final int MAX_DELETED_IDS = 200;
     private static final Object LOCK = new Object();
 
     private final SharedPreferences preferences;
@@ -32,13 +34,14 @@ public final class CallHistoryStore {
             List<JSONObject> records = read();
             JSONObject active = snapshot.optJSONObject("active");
             if (active != null && !"ended".equals(active.optString("state"))) {
-                if (!stale(active)) merge(records, active);
+                if (!stale(active) && !isDeleted(active.optString("id", ""))) merge(records, active);
             }
             JSONArray history = snapshot.optJSONArray("history");
             if (history != null) {
                 for (int index = 0; index < history.length(); index++) {
                     JSONObject item = history.optJSONObject(index);
-                    if (item != null && !stale(item)) merge(records, item);
+                    if (item != null && !stale(item)
+                            && !isDeleted(item.optString("id", ""))) merge(records, item);
                 }
             }
             records.sort(Comparator.comparingLong(CallHistoryStore::sortTime).reversed());
@@ -49,6 +52,7 @@ public final class CallHistoryStore {
 
     public void addEnded(RemoteState.ActiveCall call) {
         if (call == null) return;
+        if (isDeleted(call.id)) return;
         synchronized (LOCK) {
             List<JSONObject> records = read();
             try {
@@ -81,7 +85,9 @@ public final class CallHistoryStore {
             // Remember when the user cleared, so the gateway's next history
             // snapshot cannot resurrect the deleted records (observe() merges
             // it back). New calls carry a later timestamp and still merge.
+            // The per-record deleted set is covered by the watermark now.
             preferences.edit().remove(RECORDS)
+                    .remove(DELETED_IDS)
                     .putLong(CLEARED_AT, System.currentTimeMillis()).apply();
         }
     }
@@ -91,7 +97,9 @@ public final class CallHistoryStore {
         return preferences.getLong(CLEARED_AT, 0);
     }
 
-    /** Deletes one record by its gateway call id; no-op when unknown. */
+    /** Deletes one record by its gateway call id; no-op when unknown.
+     *  The id is remembered so the next history snapshot cannot bring
+     *  the record back (observe() merges the snapshot in). */
     public void remove(String id) {
         if (id == null || id.isEmpty()) return;
         synchronized (LOCK) {
@@ -100,10 +108,39 @@ public final class CallHistoryStore {
                 if (id.equals(records.get(index).optString("id"))) {
                     records.remove(index);
                     write(records);
-                    return;
+                    break;
                 }
             }
+            markDeleted(id);
         }
+    }
+
+    /** Remembers a deleted record id so observe() skips it. */
+    private void markDeleted(String id) {
+        List<String> deleted = deletedIds();
+        deleted.remove(id);
+        deleted.add(0, id);
+        while (deleted.size() > MAX_DELETED_IDS) deleted.remove(deleted.size() - 1);
+        JSONArray encoded = new JSONArray();
+        for (String value : deleted) encoded.put(value);
+        preferences.edit().putString(DELETED_IDS, encoded.toString()).apply();
+    }
+
+    private List<String> deletedIds() {
+        List<String> result = new ArrayList<>();
+        try {
+            JSONArray encoded = new JSONArray(preferences.getString(DELETED_IDS, "[]"));
+            for (int index = 0; index < encoded.length(); index++) {
+                String value = encoded.optString(index, "");
+                if (!value.isEmpty()) result.add(value);
+            }
+        } catch (Exception ignored) {}
+        return result;
+    }
+
+    private boolean isDeleted(String id) {
+        if (id == null || id.isEmpty()) return false;
+        return deletedIds().contains(id);
     }
 
     /** True when the record predates the user's last clear (unknown time = keep). */
