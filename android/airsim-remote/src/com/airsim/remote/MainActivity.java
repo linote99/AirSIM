@@ -52,6 +52,7 @@ public final class MainActivity extends Activity {
     private HostStore hosts;
     private MessageStore messages;
     private CallHistoryStore callHistory;
+    private ContactStore contactStore;
     private FrameLayout content;
     private LinearLayout bottomBar;
     private TextView subtitle;
@@ -74,10 +75,12 @@ public final class MainActivity extends Activity {
     private TextView dialButton;
     private LinearLayout threadsContainer;
     private LinearLayout contactsContainer;
+    private TextView contactsDesc;
     private LinearLayout contactForm;
     private EditText contactName;
     private EditText contactNumber;
     private List<JSONObject> contacts;
+    private boolean contactsFromGateway;
     private List<JSONObject> gatewayCallRecords;
     private boolean syncNoticeShown;
     private LinearLayout devicesContainer;
@@ -92,6 +95,7 @@ public final class MainActivity extends Activity {
         hosts = new HostStore(this);
         messages = new MessageStore(this);
         callHistory = new CallHistoryStore(this);
+        contactStore = new ContactStore(this);
         configureWindow();
         setContentView(buildShell());
         Ui.applySystemBarTheme(this);
@@ -616,7 +620,22 @@ public final class MainActivity extends Activity {
         }, "airsim-gateway-calls").start();
     }
 
-    /** 一条记录的时间（取 ended/updated/started 里最晚的），用于排序和去重。 */
+    /** True when contacts live on the gateway: sync is on and the
+     *  paired host runs the Lino gateway. Anything else (sync off,
+     *  not our gateway, unreachable, no host) uses the phone's own
+     *  address book. Does network I/O: call on a background thread. */
+    private boolean useGatewayContacts(RemoteHost host) {
+        return host != null && Ui.webSyncEnabled(this)
+                && WebApi.checkGateway(host) == WebApi.Gateway.OURS;
+    }
+
+    /** The contacts page line: gateway address book vs the phone's own. */
+    private void setContactsDesc(boolean gateway) {
+        if (contactsDesc == null) return;
+        contactsDesc.setText(gateway
+                ? "联系人与网页电话共用网关通讯录，两边同步。"
+                : "联系人保存在本机，不与网页电话同步。");
+    }
     private static long recordTime(JSONObject record) {
         long end = parseIsoMillis(record.optString("ended_at", ""));
         long updated = parseIsoMillis(record.optString("updated_at", ""));
@@ -741,38 +760,40 @@ public final class MainActivity extends Activity {
         }, "airsim-delete-call").start();
     }
 
-    /** 新建联系人：输名字，保存到网关通讯录（和网页电话双向同步）。 */
+    /** 新建联系人：输名字。网关是我们的就存网关通讯录（和网页电话
+     *  双向同步），否则存本机通讯录。 */
     private void promptNewContact(String number) {
-        RemoteHost host = hosts.active();
-        if (host == null) {
-            toast("请先配对设备");
-            return;
-        }
         Ui.inputDialog(this, "新建联系人", "姓名", android.text.InputType.TYPE_CLASS_TEXT,
                 "姓名不能为空", name -> new Thread(() -> {
-                    try {
-                        WebApi.addContact(host, name, number);
-                        runOnUiThread(() -> toast("已保存到通讯录"));
-                    } catch (Exception failure) {
-                        runOnUiThread(() -> toast("保存失败，请重试"));
+                    RemoteHost host = hosts.active();
+                    if (useGatewayContacts(host)) {
+                        try {
+                            WebApi.addContact(host, name, number);
+                        } catch (Exception failure) {
+                            runOnUiThread(() -> toast("保存失败，请重试"));
+                            return;
+                        }
+                    } else {
+                        contactStore.add(name, number);
                     }
+                    runOnUiThread(() -> toast("已保存到通讯录"));
                 }, "airsim-contact-add").start());
     }
 
-    /** 加入已有联系人：拉网关通讯录，点一个名字就把号码加进去。 */
+    /** 加入已有联系人：按当前通讯录来源列名字，点一个就把号码加进去。 */
     private void addToExistingContact(String number) {
-        RemoteHost host = hosts.active();
-        if (host == null) {
-            toast("请先配对设备");
-            return;
-        }
         new Thread(() -> {
+            RemoteHost host = hosts.active();
             List<JSONObject> list;
-            try {
-                list = WebApi.contacts(host);
-            } catch (Exception failure) {
-                runOnUiThread(() -> toast("无法读取联系人，请重试"));
-                return;
+            if (useGatewayContacts(host)) {
+                try {
+                    list = WebApi.contacts(host);
+                } catch (Exception failure) {
+                    runOnUiThread(() -> toast("无法读取联系人，请重试"));
+                    return;
+                }
+            } else {
+                list = contactStore.list();
             }
             if (list.isEmpty()) {
                 runOnUiThread(() -> toast("暂无联系人，先新建一个"));
@@ -783,12 +804,18 @@ public final class MainActivity extends Activity {
                 for (JSONObject contact : ContactUtil.sort(list)) {
                     String name = contact.optString("name", "");
                     items.add(new Ui.SheetItem(name, false, () -> new Thread(() -> {
-                        try {
-                            WebApi.addContact(host, name, number);
-                            runOnUiThread(() -> toast("已加入「" + name + "」"));
-                        } catch (Exception failure) {
-                            runOnUiThread(() -> toast("加入失败，请重试"));
+                        RemoteHost h = hosts.active();
+                        if (useGatewayContacts(h)) {
+                            try {
+                                WebApi.addContact(h, name, number);
+                            } catch (Exception failure) {
+                                runOnUiThread(() -> toast("加入失败，请重试"));
+                                return;
+                            }
+                        } else {
+                            contactStore.add(name, number);
                         }
+                        runOnUiThread(() -> toast("已加入「" + name + "」"));
                     }, "airsim-contact-add").start()));
                 }
                 Ui.sheetDialog(this, "把 " + number + " 加入", items);
@@ -888,8 +915,8 @@ public final class MainActivity extends Activity {
         refresh.setOnClickListener(ignored -> loadContacts());
         head.addView(refresh);
         root.addView(head);
-        root.addView(Ui.description(this, "联系人与网页电话共用网关通讯录，两边同步。"),
-                Ui.top(this, 6));
+        contactsDesc = Ui.description(this, "联系人与网页电话共用网关通讯录，两边同步。");
+        root.addView(contactsDesc, Ui.top(this, 6));
         // 添加联系人表单（默认隐藏，点 + 展开；仿网页电话的 ctForm）。
         contactForm = new LinearLayout(this);
         contactForm.setOrientation(LinearLayout.VERTICAL);
@@ -930,35 +957,47 @@ public final class MainActivity extends Activity {
         return page;
     }
 
-    /** 从网关拉联系人（和网页电话同一份通讯录）。 */
+    /** Loads the contacts page: the gateway's address book when sync
+     *  is on and the paired host runs the Lino gateway, otherwise the
+     *  phone's own address book (saved locally). */
     private void loadContacts() {
         if (contactsContainer == null) return;
-        if (!Ui.webSyncEnabled(this)) {
-            showContactsState("同步已关闭",
-                    "在设置里开启“网页电话同步”后，联系人与网页电话保持一致。");
-            return;
-        }
-        RemoteHost host = hosts.active();
-        if (host == null) {
-            showContactsState("尚未配对", "请先配对设备，再同步联系人。");
-            return;
-        }
         showContactsState("正在加载…", null);
         new Thread(() -> {
-            WebApi.Gateway gate = WebApi.checkGateway(host);
-            if (gate != WebApi.Gateway.OURS) {
-                runOnUiThread(() -> showSyncState(gate));
+            RemoteHost host = hosts.active();
+            boolean syncOn = Ui.webSyncEnabled(this);
+            WebApi.Gateway gate = null;
+            if (host != null && syncOn) {
+                gate = WebApi.checkGateway(host);
+            }
+            if (gate == WebApi.Gateway.OURS) {
+                List<JSONObject> list;
+                try {
+                    list = WebApi.contacts(host);
+                } catch (Exception failure) {
+                    runOnUiThread(() -> showContactsState("加载失败", "无法读取网关通讯录，请重试。"));
+                    return;
+                }
+                List<JSONObject> sorted = ContactUtil.sort(list);
+                runOnUiThread(() -> {
+                    contactsFromGateway = true;
+                    setContactsDesc(true);
+                    contacts = sorted;
+                    renderContacts();
+                });
                 return;
             }
-            List<JSONObject> list;
-            try {
-                list = WebApi.contacts(host);
-            } catch (Exception failure) {
-                runOnUiThread(() -> showContactsState("加载失败", "无法读取网关通讯录，请重试。"));
-                return;
+            // Local address book (sync off, not our gateway, unreachable,
+            // or nothing paired): still show the one-time sync notice
+            // when a gateway is paired but is not ours.
+            if (gate != null) {
+                final WebApi.Gateway shown = gate;
+                runOnUiThread(() -> maybeShowSyncNotice(shown));
             }
-            List<JSONObject> sorted = ContactUtil.sort(list);
+            List<JSONObject> sorted = ContactUtil.sort(contactStore.list());
             runOnUiThread(() -> {
+                contactsFromGateway = false;
+                setContactsDesc(false);
                 contacts = sorted;
                 renderContacts();
             });
@@ -975,18 +1014,6 @@ public final class MainActivity extends Activity {
             card.addView(Ui.description(this, detail), Ui.top(this, 5));
         }
         contactsContainer.addView(card);
-    }
-
-    /** 同步不可用时联系人页的提示：不是我们的网关，或 Relay 下够不着网关。 */
-    private void showSyncState(WebApi.Gateway gate) {
-        if (contactsContainer == null) return;
-        if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) {
-            showContactsState("同步暂不可用", "当前通过 Relay 连接，无法访问网关，回到局域网后自动恢复。");
-            return;
-        }
-        showContactsState("同步功能无法使用",
-                "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
-        maybeShowSyncNotice(gate);
     }
 
     /** 不是我们的网关时弹一次提示（每个会话只弹一次，不反复打扰）。 */
@@ -1041,7 +1068,18 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         textParams.leftMargin = Ui.dp(this, 12);
-        text.addView(Ui.label(this, name.isEmpty() ? "未知" : name, 17, Ui.TEXT, Gravity.START));
+        // 姓名行：名字 + 来源标签（网关 / 本地）。
+        LinearLayout nameRow = Ui.row(this);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView nameView = Ui.label(this, name.isEmpty() ? "未知" : name, 17, Ui.TEXT, Gravity.START);
+        nameRow.addView(nameView, Ui.weight());
+        TextView tag = Ui.label(this, contactsFromGateway ? "网关" : "本地", 11,
+                contactsFromGateway ? Ui.ACCENT : Ui.MUTED, Gravity.CENTER);
+        tag.setPadding(Ui.dp(this, 6), Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 2));
+        tag.setBackground(Ui.rounded(0, 10,
+                contactsFromGateway ? Ui.ACCENT : Ui.BORDER, 1, this));
+        nameRow.addView(tag);
+        text.addView(nameRow);
         for (String number : numbers) {
             text.addView(Ui.label(this, number, 13, Ui.MUTED, Gravity.START), Ui.top(this, 2));
         }
@@ -1080,44 +1118,45 @@ public final class MainActivity extends Activity {
     }
 
     /** 删联系人（和网页电话一样）：一个号码直接确认删，多个号码先选删哪个，
-     *  或删整个联系人。 */
+     *  或删整个联系人。网关通讯录走网关，本机通讯录走本地。 */
     private void deleteContact(JSONObject contact) {
         String name = contact.optString("name", "");
         List<String> numbers = ContactUtil.numbers(contact);
         RemoteHost host = hosts.active();
-        if (host == null) {
-            toast("请先配对设备");
-            return;
-        }
         if (numbers.size() <= 1) {
             String number = numbers.isEmpty() ? "" : numbers.get(0);
             Ui.confirmDialog(this, "删除联系人？", "将删除联系人「" + name + "」。",
-                    "删除", () -> deleteContactOnGateway(host, name, number));
+                    "删除", () -> deleteContactFromStore(host, name, number));
             return;
         }
         java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
         for (String number : numbers) {
             items.add(new Ui.SheetItem("删除号码 " + number, false,
-                    () -> deleteContactOnGateway(host, name, number)));
+                    () -> deleteContactFromStore(host, name, number)));
         }
         items.add(new Ui.SheetItem("删除整个联系人", true, () ->
                 Ui.confirmDialog(this, "删除联系人？",
                         "将删除联系人「" + name + "」的全部号码。",
-                        "删除", () -> deleteContactOnGateway(host, name, ""))));
+                        "删除", () -> deleteContactFromStore(host, name, ""))));
         Ui.sheetDialog(this, name, items);
     }
 
-    private void deleteContactOnGateway(RemoteHost host, String name, String number) {
+    private void deleteContactFromStore(RemoteHost host, String name, String number) {
         new Thread(() -> {
-            try {
-                WebApi.deleteContact(host, name, number);
-                runOnUiThread(() -> {
-                    toast("已删除");
-                    loadContacts();
-                });
-            } catch (Exception failure) {
-                runOnUiThread(() -> toast("删除失败，请重试"));
+            if (useGatewayContacts(host)) {
+                try {
+                    WebApi.deleteContact(host, name, number);
+                } catch (Exception failure) {
+                    runOnUiThread(() -> toast("删除失败，请重试"));
+                    return;
+                }
+            } else {
+                contactStore.delete(name, number);
             }
+            runOnUiThread(() -> {
+                toast("已删除");
+                loadContacts();
+            });
         }, "airsim-contact-delete").start();
     }
 
@@ -1134,21 +1173,22 @@ public final class MainActivity extends Activity {
             return;
         }
         RemoteHost host = hosts.active();
-        if (host == null) {
-            toast("请先配对设备");
-            return;
-        }
         new Thread(() -> {
-            try {
-                WebApi.addContact(host, name, number);
-                runOnUiThread(() -> {
-                    toast("已保存到通讯录");
-                    if (contactForm != null) contactForm.setVisibility(View.GONE);
-                    loadContacts();
-                });
-            } catch (Exception failure) {
-                runOnUiThread(() -> toast("保存失败，请重试"));
+            if (useGatewayContacts(host)) {
+                try {
+                    WebApi.addContact(host, name, number);
+                } catch (Exception failure) {
+                    runOnUiThread(() -> toast("保存失败，请重试"));
+                    return;
+                }
+            } else {
+                contactStore.add(name, number);
             }
+            runOnUiThread(() -> {
+                toast("已保存到通讯录");
+                if (contactForm != null) contactForm.setVisibility(View.GONE);
+                loadContacts();
+            });
         }, "airsim-contact-save").start();
     }
 
@@ -1650,7 +1690,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) {
-            return "0.1.11";
+            return "0.1.12";
         }
     }
 
