@@ -3,6 +3,8 @@ package com.airsim.remote;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -25,14 +27,16 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.UUID;
 
 /** iOS-style remote client: calls, messages, paired hosts and settings. */
 public final class MainActivity extends Activity {
-    private enum Page { CALLS, MESSAGES, DEVICES, SETTINGS }
+    private enum Page { CALLS, MESSAGES, CONTACTS, DEVICES, SETTINGS }
 
     private static final int REQUEST_PERMISSIONS = 200;
     private static final int REQUEST_AUDIO = 201;
@@ -62,9 +66,20 @@ public final class MainActivity extends Activity {
     private TextView activeDetail;
     private TextView activeAction;
     private LinearLayout recentContainer;
+    private TextView clearRecent;
+    private TextView allTab;
+    private TextView missedTab;
+    private String callFilter = "all";
     private EditText dialNumber;
     private TextView dialButton;
     private LinearLayout threadsContainer;
+    private LinearLayout contactsContainer;
+    private LinearLayout contactForm;
+    private EditText contactName;
+    private EditText contactNumber;
+    private List<JSONObject> contacts;
+    private List<JSONObject> gatewayCallRecords;
+    private boolean syncNoticeShown;
     private LinearLayout devicesContainer;
     private LinearLayout settingsPermissions;
     private String lastMessagesSignature;
@@ -123,6 +138,7 @@ public final class MainActivity extends Activity {
         bottomBar.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 8));
         bottomBar.setBackgroundColor(Ui.SURFACE);
         addNav(Page.CALLS, "通话", "ic_nav_phone");
+        addNav(Page.CONTACTS, "联系人", "ic_nav_contacts");
         addNav(Page.MESSAGES, "短信", "ic_nav_message");
         addNav(Page.DEVICES, "设备", "ic_nav_bluetooth");
         addNav(Page.SETTINGS, "设置", "ic_nav_settings");
@@ -165,14 +181,22 @@ public final class MainActivity extends Activity {
         activeDetail = null;
         activeAction = null;
         recentContainer = null;
+        clearRecent = null;
+        allTab = null;
+        missedTab = null;
         dialNumber = null;
         dialButton = null;
         threadsContainer = null;
+        contactsContainer = null;
+        contactForm = null;
+        contactName = null;
+        contactNumber = null;
         devicesContainer = null;
         settingsPermissions = null;
         View view = switch (target) {
             case CALLS -> callsPage();
             case MESSAGES -> messagesPage();
+            case CONTACTS -> contactsPage();
             case DEVICES -> devicesPage();
             case SETTINGS -> settingsPage();
         };
@@ -180,9 +204,12 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (target == Page.CALLS) {
             lastRecentSignature = Integer.MIN_VALUE;
+            fetchGatewayCalls();
         } else if (target == Page.MESSAGES) {
             lastMessagesSignature = null;
             refreshMessages();
+        } else if (target == Page.CONTACTS) {
+            loadContacts();
         } else if (target == Page.DEVICES) {
             refreshDevices();
         } else if (target == Page.SETTINGS) {
@@ -237,11 +264,76 @@ public final class MainActivity extends Activity {
                 + "音频走同一 Wi-Fi 的 VoWLAN。"), Ui.top(this, 8));
         root.addView(dial, Ui.top(this, 10));
 
-        root.addView(Ui.sectionTitle(this, "最近通话"), Ui.top(this, 22));
+        // 通话记录标题行：左侧标题，右侧“清空”一键清除全部记录。
+        LinearLayout recentHeader = Ui.row(this);
+        recentHeader.addView(Ui.sectionTitle(this, "通话记录"), Ui.weight());
+        clearRecent = Ui.label(this, "清空", 14, Ui.DANGER, Gravity.END);
+        clearRecent.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        clearRecent.setBackground(Ui.rounded(0, 8, Ui.DANGER, 1, this));
+        clearRecent.setClickable(true);
+        clearRecent.setFocusable(true);
+        clearRecent.setOnClickListener(ignored -> {
+            callHistory.clear();
+            lastRecentSignature = Integer.MIN_VALUE;
+            refreshCalls();
+            toast("已清空通话记录");
+            // 同步开启时，网页电话那边的记录也一起清掉，两边保持一致。
+            if (Ui.webSyncEnabled(this)) {
+                RemoteHost host = hosts.active();
+                if (host != null) {
+                    new Thread(() -> {
+                        try {
+                            WebApi.clearCalls(host);
+                        } catch (Exception failure) {}
+                    }, "airsim-clear-calls").start();
+                }
+            }
+        });
+        recentHeader.addView(clearRecent);
+        root.addView(recentHeader, Ui.top(this, 22));
+        // 通话记录 tab：全部 / 未接（仿网页电话）。
+        LinearLayout tabs = Ui.row(this);
+        allTab = tabPill("全部", "all".equals(callFilter));
+        allTab.setOnClickListener(ignored -> setCallFilter("all"));
+        tabs.addView(allTab);
+        missedTab = tabPill("未接", "missed".equals(callFilter));
+        missedTab.setOnClickListener(ignored -> setCallFilter("missed"));
+        LinearLayout.LayoutParams missedParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        missedParams.leftMargin = Ui.dp(this, 8);
+        tabs.addView(missedTab, missedParams);
+        root.addView(tabs, Ui.top(this, 12));
         recentContainer = new LinearLayout(this);
         recentContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(recentContainer, Ui.top(this, 8));
         return Ui.scroll(this, root);
+    }
+
+    /** 通话记录 tab 胶囊：选中蓝底白字，未选中灰底黑字。 */
+    private TextView tabPill(String text, boolean selected) {
+        TextView pill = Ui.label(this, text, 14, selected ? Color.WHITE : Ui.TEXT, Gravity.CENTER);
+        pill.setBackground(Ui.rounded(selected ? Ui.ACCENT : Ui.SURFACE_HIGH, 20, 0, 0, this));
+        pill.setPadding(Ui.dp(this, 18), Ui.dp(this, 7), Ui.dp(this, 18), Ui.dp(this, 7));
+        pill.setClickable(true);
+        pill.setFocusable(true);
+        return pill;
+    }
+
+    private void setCallFilter(String filter) {
+        if (filter.equals(callFilter)) return;
+        callFilter = filter;
+        refreshCallTabs();
+        lastRecentSignature = Integer.MIN_VALUE;
+        refreshCalls();
+    }
+
+    private void refreshCallTabs() {
+        if (allTab == null || missedTab == null) return;
+        boolean all = "all".equals(callFilter);
+        allTab.setBackground(Ui.rounded(all ? Ui.ACCENT : Ui.SURFACE_HIGH, 20, 0, 0, this));
+        allTab.setTextColor(all ? Color.WHITE : Ui.TEXT);
+        missedTab.setBackground(Ui.rounded(!all ? Ui.ACCENT : Ui.SURFACE_HIGH, 20, 0, 0, this));
+        missedTab.setTextColor(!all ? Color.WHITE : Ui.TEXT);
     }
 
     private View messagesPage() {
@@ -260,7 +352,23 @@ public final class MainActivity extends Activity {
         threadsContainer = new LinearLayout(this);
         threadsContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(threadsContainer, Ui.top(this, 14));
-        return Ui.scroll(this, root);
+        // 悬浮“+”新建短信：盖在列表右下角，点开先输收件人号码，再进会话页发。
+        FrameLayout page = new FrameLayout(this);
+        page.addView(Ui.scroll(this, root), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView fab = Ui.fabButton(this);
+        FrameLayout.LayoutParams fabParams = new FrameLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 56), Gravity.END | Gravity.BOTTOM);
+        fabParams.rightMargin = Ui.dp(this, 20);
+        fabParams.bottomMargin = Ui.dp(this, 20);
+        fab.setOnClickListener(ignored -> newMessage());
+        page.addView(fab, fabParams);
+        return page;
+    }
+
+    /** 新建短信：打开新短信页（收件人 + 内容 + 发送），卡槽选择不要。 */
+    private void newMessage() {
+        startActivity(new Intent(this, NewMessageActivity.class));
     }
 
     private View devicesPage() {
@@ -302,8 +410,8 @@ public final class MainActivity extends Activity {
         uiCard.addView(Ui.overline(this, "UI优化"));
         uiCard.addView(Ui.label(this, "MIUI 风格界面", 17, Ui.TEXT, Gravity.START),
                 Ui.top(this, 5));
-        uiCard.addView(Ui.description(this, "自适应深浅色主题、圆形拨号盘、通话状态圆点、"
-                + "Lino 风格黑底图标。"), Ui.top(this, 5));
+        uiCard.addView(Ui.description(this, "自适应深浅色主题、圆形拨号盘、通话记录双 tab、"
+                + "联系人同步、短信新建、Lino 风格黑底图标。"), Ui.top(this, 5));
         LinearLayout links = Ui.row(this);
         links.setGravity(Gravity.CENTER);
         View github = friendLink("ic_github", "GitHub · linote99", "https://github.com/linote99", true);
@@ -427,19 +535,93 @@ public final class MainActivity extends Activity {
             activeAction.setText(active.ringing() ? "查看来电" : "返回通话");
         }
         if (recentContainer != null) {
-            List<JSONObject> records = callHistory.recent();
-            int signature = records.toString().hashCode();
+            List<JSONObject> all = callHistory.recent();
+            List<JSONObject> records = new java.util.ArrayList<>(all);
+            // 同步开启且是我们的网关时，把网页电话的通话记录也并进来。
+            if (Ui.webSyncEnabled(this) && gatewayCallRecords != null) {
+                long cleared = callHistory.clearedAt();
+                for (JSONObject gateway : gatewayCallRecords) {
+                    long time = recordTime(gateway);
+                    if (cleared > 0 && time > 0 && time <= cleared) continue;
+                    boolean duplicate = false;
+                    for (JSONObject record : records) {
+                        if (record.optString("number", "").equals(gateway.optString("number", ""))
+                                && recordTime(record) == time) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) records.add(gateway);
+                }
+                records.sort((left, right) -> Long.compare(recordTime(right), recordTime(left)));
+            }
+            List<JSONObject> shown = new java.util.ArrayList<>();
+            for (JSONObject record : records) {
+                if ("missed".equals(callFilter) && !record.optBoolean("missed", false)) continue;
+                shown.add(record);
+            }
+            int signature = shown.toString().hashCode();
             if (signature != lastRecentSignature) {
                 lastRecentSignature = signature;
                 recentContainer.removeAllViews();
-                if (records.isEmpty()) {
-                    recentContainer.addView(Ui.description(this, "暂无通话记录"));
+                if (shown.isEmpty()) {
+                    recentContainer.addView(Ui.description(this,
+                            "missed".equals(callFilter) ? "暂无未接来电" : "暂无通话记录"));
                 } else {
-                    for (JSONObject record : records) recentContainer.addView(callRow(record),
+                    for (JSONObject record : shown) recentContainer.addView(callRow(record),
                             Ui.top(this, 6));
                 }
             }
+            // 没有任何记录时隐藏“清空”。
+            if (clearRecent != null) {
+                clearRecent.setVisibility(all.isEmpty()
+                        && (gatewayCallRecords == null || gatewayCallRecords.isEmpty())
+                        ? View.GONE : View.VISIBLE);
+            }
         }
+    }
+
+    /** 拉取网页电话的通话记录（网关 /api/calls），供通话记录页合并显示。
+     *  只在打开通话页时拉一次，平时用缓存，避免 1.5 秒轮询刷网关。 */
+    private void fetchGatewayCalls() {
+        if (!Ui.webSyncEnabled(this)) {
+            gatewayCallRecords = null;
+            return;
+        }
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            gatewayCallRecords = null;
+            return;
+        }
+        new Thread(() -> {
+            WebApi.Gateway gate = WebApi.checkGateway(host);
+            if (gate != WebApi.Gateway.OURS) {
+                runOnUiThread(() -> {
+                    gatewayCallRecords = null;
+                    maybeShowSyncNotice(gate);
+                });
+                return;
+            }
+            List<JSONObject> fetched;
+            try {
+                fetched = WebApi.gatewayCalls(host);
+            } catch (Exception failure) {
+                return;
+            }
+            runOnUiThread(() -> {
+                gatewayCallRecords = fetched;
+                lastRecentSignature = Integer.MIN_VALUE;
+                refreshCalls();
+            });
+        }, "airsim-gateway-calls").start();
+    }
+
+    /** 一条记录的时间（取 ended/updated/started 里最晚的），用于排序和去重。 */
+    private static long recordTime(JSONObject record) {
+        long end = parseIsoMillis(record.optString("ended_at", ""));
+        long updated = parseIsoMillis(record.optString("updated_at", ""));
+        long start = parseIsoMillis(record.optString("started_at", ""));
+        return Math.max(end, Math.max(updated, start));
     }
 
     private String messageSignature() {
@@ -456,24 +638,480 @@ public final class MainActivity extends Activity {
     private View callRow(JSONObject record) {
         LinearLayout card = Ui.card(this);
         card.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
-        LinearLayout top = Ui.row(this);
         boolean incoming = "incoming".equals(record.optString("direction"));
         boolean missed = record.optBoolean("missed", false);
+        // 第一行：号码（未接红色）+ 右侧通话时间（仿网页电话：今天 HH:mm，昨天，MM-dd）。
+        LinearLayout top = Ui.row(this);
         TextView number = Ui.label(this, record.optString("number", "未知号码"), 16,
                 missed ? Ui.DANGER : Ui.TEXT, Gravity.START);
         number.setTypeface(Typeface.DEFAULT_BOLD);
         top.addView(number, Ui.weight());
-        TextView state = Ui.label(this, missed ? "未接" : incoming ? "呼入" : "呼出",
-                12, missed ? Ui.DANGER : Ui.MUTED, Gravity.END);
-        top.addView(state);
+        TextView time = Ui.label(this, fmtCallTime(record.optString("ended_at",
+                record.optString("updated_at", record.optString("started_at", "")))),
+                12, Ui.MUTED, Gravity.END);
+        top.addView(time);
         card.addView(top);
-        card.addView(Ui.description(this, formatTime(record.optString("ended_at",
-                record.optString("updated_at", record.optString("started_at", ""))))),
-                Ui.top(this, 3));
+        // 第二行：箭头（↙ 呼入 / ↗ 呼出，未接红色）+ 状态（呼入/呼出 + 时长，未接红色）。
+        LinearLayout sub = Ui.row(this);
+        TextView arrow = Ui.label(this, incoming ? "↙" : "↗", 13,
+                missed ? Ui.DANGER : Ui.MUTED, Gravity.START);
+        sub.addView(arrow);
+        TextView status = Ui.label(this, callStatusText(record), 13,
+                missed ? Ui.DANGER : Ui.MUTED, Gravity.START);
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusParams.leftMargin = Ui.dp(this, 4);
+        sub.addView(status, statusParams);
+        card.addView(sub, Ui.top(this, 3));
         card.setOnClickListener(ignored -> {
             if (dialNumber != null) dialNumber.setText(record.optString("number", ""));
         });
+        // 长按弹出网页电话同款底部菜单（复制号码 / 联系人 / 黑名单 / 删除）。
+        card.setOnLongClickListener(ignored -> {
+            openCallMenu(record);
+            return true;
+        });
         return card;
+    }
+
+    /** 单条通话记录的长按菜单，和网页电话 openCallMenu 一样。 */
+    private void openCallMenu(JSONObject record) {
+        String number = record.optString("number", "");
+        java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
+        if (!number.isEmpty() && !"未知号码".equals(number)) {
+            items.add(new Ui.SheetItem("复制号码", false, () -> {
+                ClipboardManager clipboard = (ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("number", number));
+                }
+                toast("号码已复制");
+            }));
+            items.add(new Ui.SheetItem("新建联系人", false, () -> promptNewContact(number)));
+            items.add(new Ui.SheetItem("加入已有联系人", false, () -> addToExistingContact(number)));
+            items.add(new Ui.SheetItem("加入黑名单", false, () -> confirmBlock(number)));
+        }
+        items.add(new Ui.SheetItem("删除这条记录", true, () -> {
+            Ui.confirmDialog(this, "删除这条通话记录？",
+                    "将删除 " + number + " 的这条通话记录。", "删除", () -> {
+                        callHistory.remove(record.optString("id", ""));
+                        lastRecentSignature = Integer.MIN_VALUE;
+                        refreshCalls();
+                        toast("已删除 " + number);
+                    });
+        }));
+        Ui.sheetDialog(this, number.isEmpty() ? "未知号码" : number, items);
+    }
+
+    /** 新建联系人：输名字，保存到网关通讯录（和网页电话双向同步）。 */
+    private void promptNewContact(String number) {
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        Ui.inputDialog(this, "新建联系人", "姓名", android.text.InputType.TYPE_CLASS_TEXT,
+                "姓名不能为空", name -> new Thread(() -> {
+                    try {
+                        WebApi.addContact(host, name, number);
+                        runOnUiThread(() -> toast("已保存到通讯录"));
+                    } catch (Exception failure) {
+                        runOnUiThread(() -> toast("保存失败，请重试"));
+                    }
+                }, "airsim-contact-add").start());
+    }
+
+    /** 加入已有联系人：拉网关通讯录，点一个名字就把号码加进去。 */
+    private void addToExistingContact(String number) {
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        new Thread(() -> {
+            List<JSONObject> list;
+            try {
+                list = WebApi.contacts(host);
+            } catch (Exception failure) {
+                runOnUiThread(() -> toast("无法读取联系人，请重试"));
+                return;
+            }
+            if (list.isEmpty()) {
+                runOnUiThread(() -> toast("暂无联系人，先新建一个"));
+                return;
+            }
+            runOnUiThread(() -> {
+                java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
+                for (JSONObject contact : ContactUtil.sort(list)) {
+                    String name = contact.optString("name", "");
+                    items.add(new Ui.SheetItem(name, false, () -> new Thread(() -> {
+                        try {
+                            WebApi.addContact(host, name, number);
+                            runOnUiThread(() -> toast("已加入「" + name + "」"));
+                        } catch (Exception failure) {
+                            runOnUiThread(() -> toast("加入失败，请重试"));
+                        }
+                    }, "airsim-contact-add").start()));
+                }
+                Ui.sheetDialog(this, "把 " + number + " 加入", items);
+            });
+        }, "airsim-contacts-load").start();
+    }
+
+    /** 加入黑名单（和网页电话一样：已在黑名单、顺带开启拦截都会明说）。 */
+    private void confirmBlock(String number) {
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        Ui.confirmDialog(this, "加入黑名单？", "将 " + number + " 加入黑名单。",
+                "加入", () -> new Thread(() -> {
+                    try {
+                        JSONObject result = WebApi.blockAdd(host, number);
+                        runOnUiThread(() -> {
+                            if (result.optBoolean("already", false)) {
+                                toast("该号码已在黑名单中");
+                            } else if (result.optBoolean("turned_on", false)) {
+                                toast("已加入黑名单，并已开启来电拦截");
+                            } else {
+                                toast("已加入黑名单");
+                            }
+                        });
+                    } catch (Exception failure) {
+                        runOnUiThread(() -> toast("加入失败"));
+                    }
+                }, "airsim-block-add").start());
+    }
+
+    /** 通话状态文案：呼入/呼出（已接通的再加时长），未接的红色显示；
+     *  转语音信箱 / 已拦截除外。 */
+    private static String callStatusText(JSONObject record) {
+        boolean incoming = "incoming".equals(record.optString("direction"));
+        if ("voicemail".equals(record.optString("state"))) return "转语音信箱";
+        if ("blocked".equals(record.optString("state"))) return "已拦截";
+        String word = incoming ? "呼入" : "呼出";
+        long seconds = callDurationSeconds(record);
+        return seconds > 0 ? word + " " + fmtDuration(seconds) : word;
+    }
+
+    private static long callDurationSeconds(JSONObject record) {
+        long start = parseIsoMillis(record.optString("started_at", ""));
+        long end = parseIsoMillis(record.optString("ended_at",
+                record.optString("updated_at", "")));
+        if (start <= 0 || end <= start) return 0;
+        return (end - start) / 1000;
+    }
+
+    private static long parseIsoMillis(String iso) {
+        if (iso == null || iso.isEmpty()) return 0;
+        try {
+            return Instant.parse(iso).toEpochMilli();
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    /** 时长：mm:ss，超 1 小时 h:mm:ss（仿网页电话 fmtClock）。 */
+    private static String fmtDuration(long seconds) {
+        long hours = seconds / 3600;
+        long minutes = (seconds % 3600) / 60;
+        long rest = seconds % 60;
+        if (hours > 0) {
+            return hours + ":" + (minutes < 10 ? "0" : "") + minutes + ":"
+                    + (rest < 10 ? "0" : "") + rest;
+        }
+        return (minutes < 10 ? "0" : "") + minutes + ":" + (rest < 10 ? "0" : "") + rest;
+    }
+
+    /** 通话时间（仿网页电话 fmtCallTime）：今天 HH:mm，昨天，MM-dd，往年 yyyy-MM-dd。 */
+    private static String fmtCallTime(String iso) {
+        if (iso == null || iso.isEmpty()) return "";
+        try {
+            ZonedDateTime time = Instant.parse(iso).atZone(ZoneId.systemDefault());
+            LocalDate today = LocalDate.now();
+            LocalDate date = time.toLocalDate();
+            if (date.equals(today)) return time.format(DateTimeFormatter.ofPattern("HH:mm"));
+            if (date.equals(today.minusDays(1))) return "昨天";
+            if (date.getYear() == today.getYear()) {
+                return time.format(DateTimeFormatter.ofPattern("MM-dd"));
+            }
+            return time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
+        } catch (Exception ignored) {
+            return iso;
+        }
+    }
+
+    private View contactsPage() {
+        LinearLayout root = Ui.pageRoot(this);
+        LinearLayout head = Ui.row(this);
+        head.addView(Ui.title(this, "联系人"), Ui.weight());
+        TextView refresh = Ui.secondaryButton(this, "刷新");
+        refresh.setOnClickListener(ignored -> loadContacts());
+        head.addView(refresh);
+        root.addView(head);
+        root.addView(Ui.description(this, "联系人与网页电话共用网关通讯录，两边同步。"),
+                Ui.top(this, 6));
+        // 添加联系人表单（默认隐藏，点 + 展开；仿网页电话的 ctForm）。
+        contactForm = new LinearLayout(this);
+        contactForm.setOrientation(LinearLayout.VERTICAL);
+        contactForm.setVisibility(View.GONE);
+        LinearLayout formCard = Ui.card(this);
+        contactName = Ui.input(this, "姓名", android.text.InputType.TYPE_CLASS_TEXT);
+        formCard.addView(contactName);
+        contactNumber = Ui.input(this, "号码", android.text.InputType.TYPE_CLASS_PHONE);
+        formCard.addView(contactNumber, Ui.top(this, 8));
+        LinearLayout formBtns = Ui.row(this);
+        TextView save = Ui.primaryButton(this, "保存", Ui.ACCENT);
+        save.setOnClickListener(ignored -> saveContact());
+        formBtns.addView(save, Ui.weightEnd(this));
+        TextView cancel = Ui.secondaryButton(this, "取消");
+        cancel.setOnClickListener(ignored -> contactForm.setVisibility(View.GONE));
+        formBtns.addView(cancel, Ui.weightStart(this));
+        formCard.addView(formBtns, Ui.top(this, 10));
+        contactForm.addView(formCard);
+        root.addView(contactForm, Ui.top(this, 12));
+        contactsContainer = new LinearLayout(this);
+        contactsContainer.setOrientation(LinearLayout.VERTICAL);
+        root.addView(contactsContainer, Ui.top(this, 8));
+        FrameLayout page = new FrameLayout(this);
+        page.addView(Ui.scroll(this, root), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView fab = Ui.fabButton(this);
+        FrameLayout.LayoutParams fabParams = new FrameLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 56), Gravity.END | Gravity.BOTTOM);
+        fabParams.rightMargin = Ui.dp(this, 20);
+        fabParams.bottomMargin = Ui.dp(this, 20);
+        fab.setOnClickListener(ignored -> {
+            if (contactForm == null) return;
+            boolean showing = contactForm.getVisibility() == View.VISIBLE;
+            contactForm.setVisibility(showing ? View.GONE : View.VISIBLE);
+            if (!showing && contactName != null) contactName.requestFocus();
+        });
+        page.addView(fab, fabParams);
+        return page;
+    }
+
+    /** 从网关拉联系人（和网页电话同一份通讯录）。 */
+    private void loadContacts() {
+        if (contactsContainer == null) return;
+        if (!Ui.webSyncEnabled(this)) {
+            showContactsState("同步已关闭",
+                    "在设置里开启“网页电话同步”后，联系人与网页电话保持一致。");
+            return;
+        }
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            showContactsState("尚未配对", "请先配对设备，再同步联系人。");
+            return;
+        }
+        showContactsState("正在加载…", null);
+        new Thread(() -> {
+            WebApi.Gateway gate = WebApi.checkGateway(host);
+            if (gate != WebApi.Gateway.OURS) {
+                runOnUiThread(() -> showSyncState(gate));
+                return;
+            }
+            List<JSONObject> list;
+            try {
+                list = WebApi.contacts(host);
+            } catch (Exception failure) {
+                runOnUiThread(() -> showContactsState("加载失败", "无法读取网关通讯录，请重试。"));
+                return;
+            }
+            List<JSONObject> sorted = ContactUtil.sort(list);
+            runOnUiThread(() -> {
+                contacts = sorted;
+                renderContacts();
+            });
+        }, "airsim-contacts").start();
+    }
+
+    /** 联系人页的状态卡（加载中 / 空 / 关闭 / 失败）。 */
+    private void showContactsState(String title, String detail) {
+        if (contactsContainer == null) return;
+        contactsContainer.removeAllViews();
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.label(this, title, 17, Ui.TEXT, Gravity.START));
+        if (detail != null && !detail.isEmpty()) {
+            card.addView(Ui.description(this, detail), Ui.top(this, 5));
+        }
+        contactsContainer.addView(card);
+    }
+
+    /** 同步不可用时联系人页的提示：不是我们的网关，或 Relay 下够不着网关。 */
+    private void showSyncState(WebApi.Gateway gate) {
+        if (contactsContainer == null) return;
+        if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) {
+            showContactsState("同步暂不可用", "当前通过 Relay 连接，无法访问网关，回到局域网后自动恢复。");
+            return;
+        }
+        showContactsState("同步功能无法使用",
+                "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
+        maybeShowSyncNotice(gate);
+    }
+
+    /** 不是我们的网关时弹一次提示（每个会话只弹一次，不反复打扰）。 */
+    private void maybeShowSyncNotice(WebApi.Gateway gate) {
+        if (syncNoticeShown) return;
+        if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) return;
+        if (gate == WebApi.Gateway.OURS) return;
+        syncNoticeShown = true;
+        Ui.infoDialog(this, "同步功能无法使用",
+                "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
+    }
+
+    private boolean isRelay() {
+        return "relay".equals(RemoteState.transport);
+    }
+
+    /** 联系人列表：按拼音分组，头像圆 + 姓名 + 号码（仿网页电话）。 */
+    private void renderContacts() {
+        if (contactsContainer == null) return;
+        contactsContainer.removeAllViews();
+        if (contacts == null || contacts.isEmpty()) {
+            showContactsState("暂无联系人", "点右下角 + 添加。");
+            return;
+        }
+        String group = "";
+        for (JSONObject contact : contacts) {
+            String name = contact.optString("name", "");
+            String key = ContactUtil.groupKey(name);
+            if (!key.equals(group)) {
+                group = key;
+                contactsContainer.addView(Ui.sectionTitle(this, group), Ui.top(this, 14));
+            }
+            contactsContainer.addView(contactRow(contact), Ui.top(this, 6));
+        }
+    }
+
+    private View contactRow(JSONObject contact) {
+        String name = contact.optString("name", "");
+        List<String> numbers = ContactUtil.numbers(contact);
+        LinearLayout card = Ui.card(this);
+        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+        LinearLayout row = Ui.row(this);
+        TextView avatar = Ui.label(this, name.isEmpty() ? "#" : name.substring(0, 1), 17,
+                Color.WHITE, Gravity.CENTER);
+        avatar.setTypeface(Typeface.DEFAULT_BOLD);
+        avatar.setBackground(Ui.rounded(ContactUtil.avColor(name), 20, 0, 0, this));
+        int avatarSize = Ui.dp(this, 40);
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(avatarSize, avatarSize));
+        row.addView(avatar);
+        LinearLayout text = new LinearLayout(this);
+        text.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textParams.leftMargin = Ui.dp(this, 12);
+        text.addView(Ui.label(this, name.isEmpty() ? "未知" : name, 17, Ui.TEXT, Gravity.START));
+        for (String number : numbers) {
+            text.addView(Ui.label(this, number, 13, Ui.MUTED, Gravity.START), Ui.top(this, 2));
+        }
+        row.addView(text, textParams);
+        TextView del = Ui.label(this, "✕", 16, Ui.MUTED, Gravity.CENTER);
+        del.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        del.setClickable(true);
+        del.setFocusable(true);
+        del.setOnClickListener(ignored -> deleteContact(contact));
+        row.addView(del);
+        card.addView(row);
+        card.setOnClickListener(ignored -> dialContact(contact));
+        return card;
+    }
+
+    /** 点联系人拨号：一个号码直接拨，多个号码先选一个（和网页电话一样）。 */
+    private void dialContact(JSONObject contact) {
+        List<String> numbers = ContactUtil.numbers(contact);
+        if (numbers.isEmpty()) return;
+        if (numbers.size() == 1) {
+            dialContactNumber(numbers.get(0));
+            return;
+        }
+        java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
+        for (String number : numbers) {
+            items.add(new Ui.SheetItem("拨打 " + number, false,
+                    () -> dialContactNumber(number)));
+        }
+        Ui.sheetDialog(this, contact.optString("name", ""), items);
+    }
+
+    private void dialContactNumber(String number) {
+        showPage(Page.CALLS);
+        if (dialNumber != null) dialNumber.setText(number);
+        startDial();
+    }
+
+    /** 删联系人（和网页电话一样）：一个号码直接确认删，多个号码先选删哪个，
+     *  或删整个联系人。 */
+    private void deleteContact(JSONObject contact) {
+        String name = contact.optString("name", "");
+        List<String> numbers = ContactUtil.numbers(contact);
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        if (numbers.size() <= 1) {
+            String number = numbers.isEmpty() ? "" : numbers.get(0);
+            Ui.confirmDialog(this, "删除联系人？", "将删除联系人「" + name + "」。",
+                    "删除", () -> deleteContactOnGateway(host, name, number));
+            return;
+        }
+        java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
+        for (String number : numbers) {
+            items.add(new Ui.SheetItem("删除号码 " + number, false,
+                    () -> deleteContactOnGateway(host, name, number)));
+        }
+        items.add(new Ui.SheetItem("删除整个联系人", true, () ->
+                Ui.confirmDialog(this, "删除联系人？",
+                        "将删除联系人「" + name + "」的全部号码。",
+                        "删除", () -> deleteContactOnGateway(host, name, ""))));
+        Ui.sheetDialog(this, name, items);
+    }
+
+    private void deleteContactOnGateway(RemoteHost host, String name, String number) {
+        new Thread(() -> {
+            try {
+                WebApi.deleteContact(host, name, number);
+                runOnUiThread(() -> {
+                    toast("已删除");
+                    loadContacts();
+                });
+            } catch (Exception failure) {
+                runOnUiThread(() -> toast("删除失败，请重试"));
+            }
+        }, "airsim-contact-delete").start();
+    }
+
+    private void saveContact() {
+        if (contactName == null || contactNumber == null) return;
+        String name = contactName.getText().toString().trim();
+        String number = contactNumber.getText().toString().trim();
+        if (name.isEmpty()) {
+            toast("姓名不能为空");
+            return;
+        }
+        if (number.isEmpty()) {
+            toast("号码不能为空");
+            return;
+        }
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                WebApi.addContact(host, name, number);
+                runOnUiThread(() -> {
+                    toast("已保存到通讯录");
+                    if (contactForm != null) contactForm.setVisibility(View.GONE);
+                    loadContacts();
+                });
+            } catch (Exception failure) {
+                runOnUiThread(() -> toast("保存失败，请重试"));
+            }
+        }, "airsim-contact-save").start();
     }
 
     private void refreshMessages() {
@@ -515,6 +1153,17 @@ public final class MainActivity extends Activity {
                 Intent intent = new Intent(this, ConversationActivity.class)
                         .putExtra(ConversationActivity.EXTRA_PEER, thread.peer);
                 startActivity(intent);
+            });
+            // 长按弹出 MIUI 样式删除确认框：删掉与这个号码的全部短信（仅本机记录）。
+            card.setOnLongClickListener(ignored -> {
+                Ui.confirmDialog(this, "删除这个会话？",
+                        "将删除与 " + thread.peer + " 的全部短信记录（仅本机）。",
+                        "删除", () -> {
+                            messages.deleteThread(thread.peer);
+                            refreshMessages();
+                            toast("已删除 " + thread.peer);
+                        });
+                return true;
             });
             threadsContainer.addView(card, Ui.top(this, 8));
         }
@@ -636,6 +1285,33 @@ public final class MainActivity extends Activity {
         themeCard.addView(themeRow, Ui.top(this, 10));
         settingsPermissions.addView(themeCard, Ui.top(this, 16));
 
+        LinearLayout syncCard = Ui.card(this);
+        syncCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
+        syncCard.addView(Ui.overline(this, "网页电话同步"));
+        syncCard.addView(Ui.label(this, "联系人和通话记录", 14, Ui.TEXT, Gravity.START),
+                Ui.top(this, 5));
+        syncCard.addView(Ui.description(this,
+                "与网页电话双向同步：联系人和通话记录两边保持一致。需要使用 Lino 通话网关插件；"
+                + "如果检测到网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。"),
+                Ui.top(this, 4));
+        LinearLayout syncRow = Ui.row(this);
+        boolean syncOn = Ui.webSyncEnabled(this);
+        TextView syncOnBtn = Ui.secondaryButton(this, "开");
+        syncOnBtn.setTextColor(syncOn ? Ui.ACCENT : Ui.TEXT);
+        syncOnBtn.setOnClickListener(ignored -> setWebSync(true));
+        syncRow.addView(syncOnBtn, Ui.weightEnd(this));
+        TextView syncOffBtn = Ui.secondaryButton(this, "关");
+        syncOffBtn.setTextColor(!syncOn ? Ui.ACCENT : Ui.TEXT);
+        syncOffBtn.setOnClickListener(ignored -> setWebSync(false));
+        syncRow.addView(syncOffBtn, Ui.weightStart(this));
+        syncCard.addView(syncRow, Ui.top(this, 10));
+        LinearLayout syncNowRow = Ui.row(this);
+        TextView syncNowBtn = Ui.primaryButton(this, "立即同步", Ui.ACCENT);
+        syncNowBtn.setOnClickListener(ignored -> syncNow());
+        syncNowRow.addView(syncNowBtn, Ui.weight());
+        syncCard.addView(syncNowRow, Ui.top(this, 8));
+        settingsPermissions.addView(syncCard, Ui.top(this, 16));
+
         LinearLayout service = Ui.card(this);
         service.addView(Ui.overline(this, "后台连接"));
         service.addView(Ui.label(this, RemoteState.connection == RemoteState.Connection.ONLINE
@@ -755,6 +1431,82 @@ public final class MainActivity extends Activity {
         showPage(Page.SETTINGS);
     }
 
+    /** 网页电话同步开关：开启时检测一次网关，告诉用户同步能不能用。 */
+    private void setWebSync(boolean enabled) {
+        Ui.setWebSyncEnabled(this, enabled);
+        refreshSettings();
+        if (!enabled) {
+            gatewayCallRecords = null;
+            toast("已关闭网页电话同步");
+            return;
+        }
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        new Thread(() -> {
+            WebApi.Gateway gate = WebApi.checkGateway(host);
+            runOnUiThread(() -> {
+                if (gate == WebApi.Gateway.OURS) {
+                    toast("已开启网页电话同步");
+                    if (page == Page.CALLS) fetchGatewayCalls();
+                } else if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) {
+                    Ui.infoDialog(this, "同步暂不可用",
+                            "当前通过 Relay 连接，无法访问网关，同步暂不可用。回到局域网后自动恢复。");
+                } else {
+                    Ui.infoDialog(this, "同步功能无法使用",
+                            "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
+                }
+            });
+        }, "airsim-sync-check").start();
+    }
+
+    /** 立即同步：马上从网关拉最新的联系人和通话记录，不用等下次打开页面。 */
+    private void syncNow() {
+        if (!Ui.webSyncEnabled(this)) {
+            toast("同步已关闭，请先开启");
+            return;
+        }
+        RemoteHost host = hosts.active();
+        if (host == null) {
+            toast("请先配对设备");
+            return;
+        }
+        new Thread(() -> {
+            WebApi.Gateway gate = WebApi.checkGateway(host);
+            if (gate != WebApi.Gateway.OURS) {
+                runOnUiThread(() -> {
+                    if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) {
+                        Ui.infoDialog(this, "同步暂不可用",
+                                "当前通过 Relay 连接，无法访问网关，同步暂不可用。回到局域网后自动恢复。");
+                    } else {
+                        Ui.infoDialog(this, "同步功能无法使用",
+                                "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
+                    }
+                });
+                return;
+            }
+            List<JSONObject> fetchedContacts;
+            List<JSONObject> fetchedCalls;
+            try {
+                fetchedContacts = ContactUtil.sort(WebApi.contacts(host));
+                fetchedCalls = WebApi.gatewayCalls(host);
+            } catch (Exception failure) {
+                runOnUiThread(() -> toast("同步失败，请重试"));
+                return;
+            }
+            runOnUiThread(() -> {
+                contacts = fetchedContacts;
+                gatewayCallRecords = fetchedCalls;
+                lastRecentSignature = Integer.MIN_VALUE;
+                refreshCalls();
+                if (contactsContainer != null) renderContacts();
+                toast("同步完成");
+            });
+        }, "airsim-sync-now").start();
+    }
+
     private void restartConnection() {
         RemoteConnectionService.stop(this);
         handler.postDelayed(() -> {
@@ -860,7 +1612,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) {
-            return "0.1.3";
+            return "0.1.10";
         }
     }
 

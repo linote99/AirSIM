@@ -18,6 +18,7 @@ import java.util.UUID;
 public final class MessageStore {
     private static final String FILE = "airsim_remote_messages";
     private static final String RECORDS = "records";
+    private static final String DELETED_THREADS = "deleted_threads";
     private static final int MAX_RECORDS = 2_000;
     private static final Object LOCK = new Object();
 
@@ -54,6 +55,14 @@ public final class MessageStore {
                 if (value == null) continue;
                 String id = value.optString("delivery_id", "");
                 if (id.isEmpty() || contains(records, id)) continue;
+                String peer = value.optString("sender", "未知号码");
+                // Skip messages that predate the user's deletion of this
+                // thread, so the next sync cannot resurrect it.
+                long deleted = deletedAt(peer);
+                if (deleted > 0) {
+                    long time = parseTime(value.optString("timestamp", ""));
+                    if (time > 0 && time <= deleted) continue;
+                }
                 try {
                     JSONObject record = new JSONObject()
                             .put("id", id)
@@ -152,6 +161,40 @@ public final class MessageStore {
     public void clear() {
         synchronized (LOCK) {
             preferences.edit().remove(RECORDS).apply();
+        }
+    }
+
+    /** Deletes a whole thread (all messages with this peer) and remembers
+     *  the deletion time, so the gateway sync cannot bring it back. */
+    public void deleteThread(String peer) {
+        if (peer == null || peer.isEmpty()) return;
+        synchronized (LOCK) {
+            List<JSONObject> records = read();
+            records.removeIf(record -> peer.equals(record.optString("peer")));
+            write(records);
+            try {
+                JSONObject deleted = new JSONObject(preferences.getString(DELETED_THREADS, "{}"));
+                deleted.put(peer, System.currentTimeMillis());
+                preferences.edit().putString(DELETED_THREADS, deleted.toString()).apply();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private long deletedAt(String peer) {
+        try {
+            return new JSONObject(preferences.getString(DELETED_THREADS, "{}"))
+                    .optLong(peer, 0);
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private static long parseTime(String iso) {
+        if (iso == null || iso.isEmpty()) return 0;
+        try {
+            return Instant.parse(iso).toEpochMilli();
+        } catch (Exception ignored) {
+            return 0;
         }
     }
 

@@ -1,6 +1,7 @@
 package com.airsim.remote;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
@@ -8,11 +9,13 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -51,6 +54,8 @@ public final class Ui {
     public static final String THEME_DARK = "dark";
     private static final String THEME_PREFS = "airsim_theme";
     private static final String THEME_KEY = "mode";
+    private static final String SYNC_PREFS = "airsim_sync";
+    private static final String SYNC_KEY = "web_sync";
 
     private Ui() {}
 
@@ -62,6 +67,18 @@ public final class Ui {
     public static void setThemeMode(Context context, String mode) {
         context.getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
                 .edit().putString(THEME_KEY, mode).apply();
+    }
+
+    /** Whether the web-phone sync is enabled (default on): contacts and
+     *  call history are shared with the web phone through the gateway. */
+    public static boolean webSyncEnabled(Context context) {
+        return context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(SYNC_KEY, true);
+    }
+
+    public static void setWebSyncEnabled(Context context, boolean enabled) {
+        context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(SYNC_KEY, enabled).apply();
     }
 
     public static boolean isDark(Context context) {
@@ -283,6 +300,18 @@ public final class Ui {
         return view;
     }
 
+    /** Floating action button: 56dp accent circle with a white "+" (new SMS).
+     *  Size/position are set by the caller (FrameLayout params); this only
+     *  styles the button itself. */
+    public static TextView fabButton(Context context) {
+        TextView view = label(context, "+", 28, Color.WHITE, Gravity.CENTER);
+        view.setTypeface(Typeface.DEFAULT_BOLD);
+        view.setBackground(rounded(ACCENT, 28, 0, 0, context));
+        view.setClickable(true);
+        view.setFocusable(true);
+        return view;
+    }
+
     /** Small status dot (SIP gateway web-phone style): a solid circle of the given diameter. */
     public static View statusDot(Context context, int color, int diameterDp) {
         View dot = new View(context);
@@ -305,6 +334,220 @@ public final class Ui {
         TextView view = secondaryButton(context, text);
         view.setTextColor(DANGER);
         return view;
+    }
+
+    /** MIUI-style confirm dialog: rounded card on a transparent window,
+     *  title + message, text buttons （取消 grey, confirm red). */
+    public static void confirmDialog(Activity activity, String title, String message,
+                                     String confirmText, Runnable onConfirm) {
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(rounded(SURFACE, 24, 0, 0, activity));
+        root.setPadding(dp(activity, 20), dp(activity, 18), dp(activity, 20), dp(activity, 12));
+        TextView titleView = label(activity, title, 17, TEXT, Gravity.START);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(titleView);
+        TextView messageView = label(activity, message, 14, MUTED, Gravity.START);
+        root.addView(messageView, top(activity, 8));
+        LinearLayout buttons = row(activity);
+        buttons.setGravity(Gravity.END);
+        TextView cancel = label(activity, "取消", 15, MUTED, Gravity.CENTER);
+        cancel.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        cancel.setClickable(true);
+        cancel.setFocusable(true);
+        cancel.setOnClickListener(ignored -> dialog.dismiss());
+        TextView confirm = label(activity, confirmText, 15, DANGER, Gravity.CENTER);
+        confirm.setTypeface(Typeface.DEFAULT_BOLD);
+        confirm.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        confirm.setClickable(true);
+        confirm.setFocusable(true);
+        confirm.setOnClickListener(ignored -> {
+            dialog.dismiss();
+            onConfirm.run();
+        });
+        buttons.addView(cancel);
+        buttons.addView(confirm);
+        root.addView(buttons, top(activity, 14));
+        dialog.setContentView(root);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int width = (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.85);
+            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
+    /** MIUI-style info dialog: title + message, one "知道了" button. */
+    public static void infoDialog(Activity activity, String title, String message) {
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(rounded(SURFACE, 24, 0, 0, activity));
+        root.setPadding(dp(activity, 20), dp(activity, 18), dp(activity, 20), dp(activity, 12));
+        TextView titleView = label(activity, title, 17, TEXT, Gravity.START);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(titleView);
+        TextView messageView = label(activity, message, 14, MUTED, Gravity.START);
+        root.addView(messageView, top(activity, 8));
+        LinearLayout buttons = row(activity);
+        buttons.setGravity(Gravity.END);
+        TextView ok = label(activity, "知道了", 15, ACCENT, Gravity.CENTER);
+        ok.setTypeface(Typeface.DEFAULT_BOLD);
+        ok.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        ok.setClickable(true);
+        ok.setFocusable(true);
+        ok.setOnClickListener(ignored -> dialog.dismiss());
+        buttons.addView(ok);
+        root.addView(buttons, top(activity, 14));
+        dialog.setContentView(root);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int width = (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.85);
+            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
+    /** MIUI-style input dialog: title + one input + 取消 / 保存 (blue).
+     *  Empty input shows `emptyHint` as a toast and keeps the dialog open. */
+    public static void inputDialog(Activity activity, String title, String hint, int inputType,
+                                   String emptyHint,
+                                   java.util.function.Consumer<String> onSave) {
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(rounded(SURFACE, 24, 0, 0, activity));
+        root.setPadding(dp(activity, 20), dp(activity, 18), dp(activity, 20), dp(activity, 12));
+        TextView titleView = label(activity, title, 17, TEXT, Gravity.START);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(titleView);
+        EditText field = input(activity, hint, inputType);
+        root.addView(field, top(activity, 12));
+        LinearLayout buttons = row(activity);
+        buttons.setGravity(Gravity.END);
+        TextView cancel = label(activity, "取消", 15, MUTED, Gravity.CENTER);
+        cancel.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        cancel.setClickable(true);
+        cancel.setFocusable(true);
+        cancel.setOnClickListener(ignored -> dialog.dismiss());
+        TextView save = label(activity, "保存", 15, ACCENT, Gravity.CENTER);
+        save.setTypeface(Typeface.DEFAULT_BOLD);
+        save.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        save.setClickable(true);
+        save.setFocusable(true);
+        save.setOnClickListener(ignored -> {
+            String text = field.getText().toString().trim();
+            if (text.isEmpty()) {
+                android.widget.Toast.makeText(activity, emptyHint,
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            dialog.dismiss();
+            onSave.accept(text);
+        });
+        buttons.addView(cancel);
+        buttons.addView(save);
+        root.addView(buttons, top(activity, 14));
+        dialog.setContentView(root);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int width = (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.85);
+            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
+    /** One option row in a bottom sheet (web-phone openSheet style). */
+    public static final class SheetItem {
+        public final String label;
+        public final boolean danger;
+        public final Runnable action;
+
+        public SheetItem(String label, boolean danger, Runnable action) {
+            this.label = label;
+            this.danger = danger;
+            this.action = action;
+        }
+    }
+
+    /** MIUI-style bottom sheet: title on top, option rows, 取消 at the bottom.
+     *  Same shape as the web phone's long-press menu.
+     *  v19 bug (blank sheet on li's phone): the content view had the default
+     *  MATCH_PARENT params, so the window measured full-screen, and the
+     *  gravity/size were set before show() and never applied. Fixed by
+     *  giving the root explicit WRAP_CONTENT params, giving every row
+     *  explicit full-width params, and configuring the window after show(). */
+    public static void sheetDialog(Activity activity, String title,
+                                   java.util.List<SheetItem> items) {
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(SURFACE);
+        float radius = dp(activity, 24);
+        bg.setCornerRadii(new float[]{radius, radius, radius, radius, 0, 0, 0, 0});
+        root.setBackground(bg);
+        root.setPadding(0, dp(activity, 12), 0, dp(activity, 16));
+        root.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView titleView = label(activity, title, 15, MUTED, Gravity.CENTER);
+        root.addView(titleView, rowParams(activity));
+        for (int index = 0; index < items.size(); index++) {
+            SheetItem item = items.get(index);
+            root.addView(divider(activity, 10));
+            TextView row = label(activity, item.label, 16,
+                    item.danger ? DANGER : TEXT, Gravity.CENTER);
+            row.setPadding(dp(activity, 16), dp(activity, 13), dp(activity, 16), dp(activity, 13));
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setOnClickListener(ignored -> {
+                dialog.dismiss();
+                if (item.action != null) item.action.run();
+            });
+            root.addView(row, rowParams(activity));
+        }
+        root.addView(divider(activity, 10));
+        TextView cancel = label(activity, "取消", 16, TEXT, Gravity.CENTER);
+        cancel.setPadding(dp(activity, 16), dp(activity, 13), dp(activity, 16), dp(activity, 13));
+        cancel.setClickable(true);
+        cancel.setFocusable(true);
+        cancel.setOnClickListener(ignored -> dialog.dismiss());
+        root.addView(cancel, rowParams(activity));
+        dialog.setContentView(root);
+        // Configure the window AFTER show(): gravity/size set before the
+        // window is attached are ignored on some devices.
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setGravity(Gravity.BOTTOM);
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    /** Full-width row params for sheet items (also centers the text). */
+    private static LinearLayout.LayoutParams rowParams(Context context) {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private static View divider(Context context, int topDp) {
+        View line = new View(context);
+        line.setBackgroundColor(BORDER);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 1));
+        params.topMargin = dp(context, topDp);
+        line.setLayoutParams(params);
+        return line;
     }
 
     public static EditText input(Context context, String hint, int inputType) {

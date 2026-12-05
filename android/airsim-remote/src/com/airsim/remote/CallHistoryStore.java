@@ -15,6 +15,7 @@ import java.util.List;
 public final class CallHistoryStore {
     private static final String FILE = "airsim_remote_calls";
     private static final String RECORDS = "records";
+    private static final String CLEARED_AT = "cleared_at";
     private static final int MAX_RECORDS = 100;
     private static final Object LOCK = new Object();
 
@@ -31,13 +32,13 @@ public final class CallHistoryStore {
             List<JSONObject> records = read();
             JSONObject active = snapshot.optJSONObject("active");
             if (active != null && !"ended".equals(active.optString("state"))) {
-                merge(records, active);
+                if (!stale(active)) merge(records, active);
             }
             JSONArray history = snapshot.optJSONArray("history");
             if (history != null) {
                 for (int index = 0; index < history.length(); index++) {
                     JSONObject item = history.optJSONObject(index);
-                    if (item != null) merge(records, item);
+                    if (item != null && !stale(item)) merge(records, item);
                 }
             }
             records.sort(Comparator.comparingLong(CallHistoryStore::sortTime).reversed());
@@ -77,8 +78,40 @@ public final class CallHistoryStore {
 
     public void clear() {
         synchronized (LOCK) {
-            preferences.edit().remove(RECORDS).apply();
+            // Remember when the user cleared, so the gateway's next history
+            // snapshot cannot resurrect the deleted records (observe() merges
+            // it back). New calls carry a later timestamp and still merge.
+            preferences.edit().remove(RECORDS)
+                    .putLong(CLEARED_AT, System.currentTimeMillis()).apply();
         }
+    }
+
+    /** When the user last cleared (epoch ms, 0 = never). */
+    public long clearedAt() {
+        return preferences.getLong(CLEARED_AT, 0);
+    }
+
+    /** Deletes one record by its gateway call id; no-op when unknown. */
+    public void remove(String id) {
+        if (id == null || id.isEmpty()) return;
+        synchronized (LOCK) {
+            List<JSONObject> records = read();
+            for (int index = 0; index < records.size(); index++) {
+                if (id.equals(records.get(index).optString("id"))) {
+                    records.remove(index);
+                    write(records);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** True when the record predates the user's last clear (unknown time = keep). */
+    private boolean stale(JSONObject item) {
+        long clearedAt = preferences.getLong(CLEARED_AT, 0);
+        if (clearedAt <= 0) return false;
+        long time = sortTime(item);
+        return time > 0 && time <= clearedAt;
     }
 
     private static void merge(List<JSONObject> records, JSONObject incoming) {
