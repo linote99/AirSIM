@@ -7,6 +7,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -250,6 +251,59 @@ public final class Ui {
         @Override protected void onDraw(Canvas canvas) {
             float r = Math.min(getWidth(), getHeight()) / 2f;
             canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, r, paint);
+        }
+    }
+
+    /** Small battery icon drawn on canvas, iOS-widget style: outline + fill
+     *  level + nub. Green while charging, red at or below 20%, otherwise
+     *  the theme text color (the same rule as the iOS widget). */
+    public static class BatteryView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int percent = -1;
+        private boolean charging;
+
+        public BatteryView(Context context) {
+            super(context);
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        public void setLevel(int percent, boolean charging) {
+            this.percent = percent;
+            this.charging = charging;
+            invalidate();
+        }
+
+        private int color() {
+            if (charging) return SUCCESS;
+            if (percent >= 0 && percent <= 20) return DANGER;
+            return TEXT;
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (percent < 0) return;
+            float density = getResources().getDisplayMetrics().density;
+            float stroke = Math.max(1.5f, density * 1.5f);
+            float w = getWidth(), h = getHeight();
+            float nubW = w * 0.08f;
+            float bodyW = w - nubW - stroke;
+            int c = color();
+            paint.setColor(c);
+            float nubH = h * 0.45f;
+            canvas.drawRect(bodyW + stroke, (h - nubH) / 2f, w, (h + nubH) / 2f, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            RectF body = new RectF(stroke / 2f, stroke / 2f,
+                    bodyW + stroke / 2f, h - stroke / 2f);
+            float radius = Math.min(h, bodyW) * 0.18f;
+            canvas.drawRoundRect(body, radius, radius, paint);
+            paint.setStyle(Paint.Style.FILL);
+            float fillW = (bodyW - stroke * 2)
+                    * Math.max(0, Math.min(100, percent)) / 100f;
+            if (fillW > 0) {
+                RectF fill = new RectF(stroke + 1, stroke + 1,
+                        stroke + 1 + fillW, h - stroke - 1);
+                canvas.drawRoundRect(fill, radius / 2f, radius / 2f, paint);
+            }
         }
     }
 

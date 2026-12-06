@@ -103,6 +103,7 @@ public final class RemoteConnectionService extends Service {
                 hosts.updateHealth(host.agentId, health);
                 RemoteState.publishHealth(health);
                 RemoteState.setOnline(host, "在线 · " + host.addressLine());
+                hosts.markOnline(host.agentId, "lan");
                 updateStatus("AirSIM 已连接", host.displayName() + " · 后台待机");
                 lastHealth = System.currentTimeMillis();
 
@@ -127,6 +128,7 @@ public final class RemoteConnectionService extends Service {
                         hosts.updateHealth(host.agentId, refreshed);
                         RemoteState.publishHealth(refreshed);
                         RemoteState.setOnline(host, "在线 · " + host.addressLine());
+                        hosts.markOnline(host.agentId, "lan");
                         lastHealth = now;
                     }
                     long waitStarted = System.currentTimeMillis();
@@ -185,6 +187,7 @@ public final class RemoteConnectionService extends Service {
         RelayApi relay = new RelayApi(host);
         long cursor = 0;
         RemoteState.setRelayOnline(host, "Relay 在线");
+        hosts.markOnline(host.agentId, "relay");
         updateStatus("AirSIM Relay 已连接", host.displayName() + " · 公网中继");
         while (running && host.agentId.equals(hosts.activeId())) {
             RelayApi.EventBatch batch = relay.events(cursor);

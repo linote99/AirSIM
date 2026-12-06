@@ -40,6 +40,7 @@ public final class MainActivity extends Activity {
 
     private static final int REQUEST_PERMISSIONS = 200;
     private static final int REQUEST_AUDIO = 201;
+    private static final int REQUEST_IMPORT_CONTACTS = 202;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTask = new Runnable() {
         @Override public void run() {
@@ -62,6 +63,8 @@ public final class MainActivity extends Activity {
 
     private TextView callsStatus;
     private TextView callsDetail;
+    private Ui.BatteryView headerBatteryIcon;
+    private TextView headerBatteryText;
     private LinearLayout activeCard;
     private TextView activeTitle;
     private TextView activeDetail;
@@ -80,11 +83,14 @@ public final class MainActivity extends Activity {
     private EditText contactName;
     private EditText contactNumber;
     private List<JSONObject> contacts;
-    private boolean contactsFromGateway;
     private List<JSONObject> gatewayCallRecords;
     private boolean syncNoticeShown;
     private LinearLayout devicesContainer;
     private LinearLayout settingsPermissions;
+    private TextView importButton;
+    private TextView syncOnBtn;
+    private TextView syncOffBtn;
+    private boolean importing;
     private String lastMessagesSignature;
     private int lastRecentSignature = Integer.MIN_VALUE;
     private String openedIncomingCall = "";
@@ -129,6 +135,20 @@ public final class MainActivity extends Activity {
         statusRow.addView(statusDot);
         subtitle = Ui.label(this, "尚未配对", 13, Ui.MUTED, Gravity.START);
         statusRow.addView(subtitle);
+        // 电量图标 + 百分比：图标紧贴百分比前面，不带“电量”二字；
+        // 未知时两个都隐藏（见 refreshHeader）。
+        headerBatteryIcon = new Ui.BatteryView(this);
+        LinearLayout.LayoutParams headerBatteryIconParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 25), Ui.dp(this, 12));
+        headerBatteryIconParams.leftMargin = Ui.dp(this, 6);
+        statusRow.addView(headerBatteryIcon, headerBatteryIconParams);
+        headerBatteryText = Ui.label(this, "", 13, Ui.MUTED, Gravity.START);
+        LinearLayout.LayoutParams headerBatteryTextParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerBatteryTextParams.leftMargin = Ui.dp(this, 4);
+        statusRow.addView(headerBatteryText, headerBatteryTextParams);
+        headerBatteryIcon.setVisibility(View.GONE);
+        headerBatteryText.setVisibility(View.GONE);
         header.addView(statusRow, Ui.top(this, 5));
         root.addView(header);
 
@@ -400,6 +420,10 @@ public final class MainActivity extends Activity {
         settingsPermissions.setOrientation(LinearLayout.VERTICAL);
         root.addView(settingsPermissions, Ui.top(this, 8));
 
+        // 网页电话同步卡片（原先在 settingsPermissions 里，现挪到这里，
+        // 位于手机通讯录之后、关于之前；开/关状态由 refreshSyncToggle 刷新）。
+        root.addView(buildSyncCard(), Ui.top(this, 18));
+
         LinearLayout about = Ui.card(this);
         about.addView(Ui.overline(this, "关于"));
         about.addView(Ui.label(this, "AirSIM 远程客户端", 17, Ui.TEXT, Gravity.START),
@@ -464,26 +488,49 @@ public final class MainActivity extends Activity {
         if (host == null) {
             statusDot.setBackground(Ui.rounded(Ui.MUTED, 7, 0, 0, this));
             subtitle.setText("尚未配对设备");
+            headerBatteryIcon.setVisibility(View.GONE);
+            headerBatteryText.setVisibility(View.GONE);
             return;
         }
-        int color = switch (RemoteState.connection) {
-            case ONLINE -> Ui.SUCCESS;
-            case CONNECTING -> Ui.WARNING;
-            default -> Ui.DANGER;
-        };
+        // While the first probe of a new process is still running the live
+        // state is UNPAIRED; a fresh last probe stands in for it (iOS-style)
+        // so reopening the app does not flash "离线". A real failure sets
+        // OFFLINE and is never masked by the cache.
+        boolean liveOnline = RemoteState.connection == RemoteState.Connection.ONLINE;
+        boolean cachedOnline = !liveOnline
+                && RemoteState.connection == RemoteState.Connection.UNPAIRED
+                && host.lastOnlineFresh();
+        boolean effectiveOnline = liveOnline || cachedOnline;
+        int color = effectiveOnline ? Ui.SUCCESS
+                : RemoteState.connection == RemoteState.Connection.CONNECTING
+                        ? Ui.WARNING : Ui.DANGER;
         statusDot.setBackground(Ui.rounded(color, 7, 0, 0, this));
         String text;
+        boolean showBattery = false;
         if (active != null && active.ringing()) text = "来电 · " + active.title();
         else if (active != null) text = "通话中 · " + active.title();
-        else if (RemoteState.connection == RemoteState.Connection.ONLINE) {
-            text = host.displayName() + ("relay".equals(RemoteState.transport)
-                    ? " · Relay 在线" : " · 在线");
+        else if (effectiveOnline) {
+            boolean relay = cachedOnline ? "relay".equals(host.lastTransport)
+                    : "relay".equals(RemoteState.transport);
+            text = host.displayName() + (relay ? " · Relay 在线" : " · VoWLAN 在线");
+            showBattery = true;
         } else if (RemoteState.connection == RemoteState.Connection.CONNECTING) {
             text = "正在连接 " + host.displayName();
         } else {
             text = host.displayName() + " · 离线";
         }
         subtitle.setText(text);
+        // 电量图标 + 百分比只在在线时显示，未知时隐藏（图标在百分比前面）。
+        String batteryText = showBattery ? host.batteryPercentText() : null;
+        if (batteryText != null) {
+            headerBatteryIcon.setVisibility(View.VISIBLE);
+            headerBatteryIcon.setLevel(host.batteryPercent, host.batteryCharging);
+            headerBatteryText.setVisibility(View.VISIBLE);
+            headerBatteryText.setText(batteryText);
+        } else {
+            headerBatteryIcon.setVisibility(View.GONE);
+            headerBatteryText.setVisibility(View.GONE);
+        }
         if (active != null && active.ringing() && !active.id.equals(openedIncomingCall)) {
             openedIncomingCall = active.id;
             startActivity(new Intent(this, CallActivity.class)
@@ -517,13 +564,19 @@ public final class MainActivity extends Activity {
             callsStatus.setTextColor(Ui.WARNING);
             callsDetail.setText("先配对一个设备，才能远程拨号、接听和收发短信。");
         } else {
-            boolean online = RemoteState.connection == RemoteState.Connection.ONLINE;
+            boolean liveOnline = RemoteState.connection == RemoteState.Connection.ONLINE;
+            boolean cachedOnline = !liveOnline
+                    && RemoteState.connection == RemoteState.Connection.UNPAIRED
+                    && host.lastOnlineFresh();
+            boolean online = liveOnline || cachedOnline;
+            boolean relay = cachedOnline ? "relay".equals(host.lastTransport)
+                    : "relay".equals(RemoteState.transport);
             callsStatus.setText(online
-                    ? ("relay".equals(RemoteState.transport) ? "Relay 已连接" : "已连接")
+                    ? (relay ? "Relay 已连接" : "VoWLAN 在线")
                     : "离线");
             callsStatus.setTextColor(online ? Ui.SUCCESS : Ui.DANGER);
             callsDetail.setText(host.displayName() + "  "
-                    + ("relay".equals(RemoteState.transport)
+                    + (relay
                     ? (host.relayUrl == null ? "Relay" : host.relayUrl)
                     : host.addressLine())
                     + (RemoteState.lastError.isEmpty() ? "" : "\n" + RemoteState.lastError));
@@ -598,7 +651,7 @@ public final class MainActivity extends Activity {
             return;
         }
         new Thread(() -> {
-            WebApi.Gateway gate = WebApi.checkGateway(host);
+            WebApi.Gateway gate = checkGatewayAndAutoOffSync(host);
             if (gate != WebApi.Gateway.OURS) {
                 runOnUiThread(() -> {
                     gatewayCallRecords = null;
@@ -626,14 +679,40 @@ public final class MainActivity extends Activity {
      *  address book. Does network I/O: call on a background thread. */
     private boolean useGatewayContacts(RemoteHost host) {
         return host != null && Ui.webSyncEnabled(this)
-                && WebApi.checkGateway(host) == WebApi.Gateway.OURS;
+                && checkGatewayAndAutoOffSync(host) == WebApi.Gateway.OURS;
     }
 
-    /** The contacts page line: gateway address book vs the phone's own. */
+    /** Runs the gateway check and, when the paired host answers but is
+     *  not our Lino gateway, turns web-phone sync off (persisted).
+     *  The toggle flips off as soon as a NOT_OURS verdict is observed.
+     *  UNREACHABLE never turns sync off (the gateway may be ours but
+     *  unreachable right now, e.g. Relay mode), and sync is never
+     *  turned back on automatically. Call on a background thread;
+     *  the Settings toggle refresh posts to the main thread.
+     *  Returns the verdict. */
+    private WebApi.Gateway checkGatewayAndAutoOffSync(RemoteHost host) {
+        WebApi.Gateway gate = WebApi.checkGateway(host);
+        if (gate == WebApi.Gateway.NOT_OURS) applySyncAutoOff();
+        return gate;
+    }
+
+    private void applySyncAutoOff() {
+        if (!Ui.webSyncEnabled(this)) return;
+        Ui.setWebSyncEnabled(this, false);
+        runOnUiThread(() -> {
+            gatewayCallRecords = null;
+            if (page == Page.SETTINGS) {
+                refreshSyncToggle();
+                refreshSettings();
+            }
+        });
+    }
+
+    /** The contacts page line: merged (gateway + local) vs the phone's own. */
     private void setContactsDesc(boolean gateway) {
         if (contactsDesc == null) return;
         contactsDesc.setText(gateway
-                ? "联系人与网页电话共用网关通讯录，两边同步。"
+                ? "网关通讯录与本机联系人一起显示；网关联系人与网页电话同步。"
                 : "联系人保存在本机，不与网页电话同步。");
     }
     private static long recordTime(JSONObject record) {
@@ -780,20 +859,28 @@ public final class MainActivity extends Activity {
                 }, "airsim-contact-add").start());
     }
 
-    /** 加入已有联系人：按当前通讯录来源列名字，点一个就把号码加进去。 */
+    /** 加入已有联系人：按当前通讯录列名字（同步开且是我们的网关时，
+     *  列出网关 + 本机合并后的联系人），点一个就把号码加进那条联系人
+     *  自己的通讯录（网关的走网关，本机的走本地）。 */
     private void addToExistingContact(String number) {
         new Thread(() -> {
             RemoteHost host = hosts.active();
             List<JSONObject> list;
-            if (useGatewayContacts(host)) {
+            boolean syncOn = Ui.webSyncEnabled(this);
+            WebApi.Gateway gate = null;
+            if (host != null && syncOn) {
+                gate = checkGatewayAndAutoOffSync(host);
+            }
+            if (gate == WebApi.Gateway.OURS) {
                 try {
-                    list = WebApi.contacts(host);
+                    list = mergeContacts(WebApi.contacts(host), contactStore.list());
                 } catch (Exception failure) {
                     runOnUiThread(() -> toast("无法读取联系人，请重试"));
                     return;
                 }
             } else {
                 list = contactStore.list();
+                for (JSONObject contact : list) tagContactSource(contact, "local");
             }
             if (list.isEmpty()) {
                 runOnUiThread(() -> toast("暂无联系人，先新建一个"));
@@ -803,9 +890,14 @@ public final class MainActivity extends Activity {
                 java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
                 for (JSONObject contact : ContactUtil.sort(list)) {
                     String name = contact.optString("name", "");
+                    boolean fromGateway = "gateway".equals(contact.optString("source", ""));
                     items.add(new Ui.SheetItem(name, false, () -> new Thread(() -> {
                         RemoteHost h = hosts.active();
-                        if (useGatewayContacts(h)) {
+                        if (fromGateway && h == null) {
+                            runOnUiThread(() -> toast("加入失败，请重试"));
+                            return;
+                        }
+                        if (fromGateway) {
                             try {
                                 WebApi.addContact(h, name, number);
                             } catch (Exception failure) {
@@ -957,6 +1049,41 @@ public final class MainActivity extends Activity {
         return page;
     }
 
+    /** Merges gateway + local contacts for display: a number that is in
+     *  both is kept on the gateway entry only (the gateway wins, mirroring
+     *  the "a number belongs to one contact" rule) and dropped from the
+     *  local entry; a local entry left with no numbers is dropped.
+     *  Each entry is tagged with its source ("gateway"/"local") for the
+     *  row pill and for delete routing. Local entries are display-only —
+     *  they are never uploaded to the gateway here. */
+    private static java.util.List<JSONObject> mergeContacts(
+            java.util.List<JSONObject> gateway, java.util.List<JSONObject> local) {
+        java.util.List<JSONObject> result = new java.util.ArrayList<>();
+        java.util.Set<String> gatewayNumbers = new java.util.HashSet<>();
+        for (JSONObject contact : gateway) {
+            for (String number : ContactUtil.numbers(contact)) gatewayNumbers.add(number);
+            tagContactSource(contact, "gateway");
+            result.add(contact);
+        }
+        for (JSONObject contact : local) {
+            java.util.List<String> kept = new java.util.ArrayList<>();
+            for (String number : ContactUtil.numbers(contact)) {
+                if (!gatewayNumbers.contains(number)) kept.add(number);
+            }
+            if (kept.isEmpty()) continue;
+            try {
+                contact.put("numbers", new org.json.JSONArray(kept));
+            } catch (Exception ignored) {}
+            tagContactSource(contact, "local");
+            result.add(contact);
+        }
+        return result;
+    }
+
+    private static void tagContactSource(JSONObject contact, String source) {
+        try { contact.put("source", source); } catch (Exception ignored) {}
+    }
+
     /** Loads the contacts page: the gateway's address book when sync
      *  is on and the paired host runs the Lino gateway, otherwise the
      *  phone's own address book (saved locally). */
@@ -968,19 +1095,20 @@ public final class MainActivity extends Activity {
             boolean syncOn = Ui.webSyncEnabled(this);
             WebApi.Gateway gate = null;
             if (host != null && syncOn) {
-                gate = WebApi.checkGateway(host);
+                gate = checkGatewayAndAutoOffSync(host);
             }
             if (gate == WebApi.Gateway.OURS) {
                 List<JSONObject> list;
                 try {
-                    list = WebApi.contacts(host);
+                    // Merged view: gateway contacts plus the local ones
+                    // (local contacts are display-only, never uploaded).
+                    list = mergeContacts(WebApi.contacts(host), contactStore.list());
                 } catch (Exception failure) {
                     runOnUiThread(() -> showContactsState("加载失败", "无法读取网关通讯录，请重试。"));
                     return;
                 }
                 List<JSONObject> sorted = ContactUtil.sort(list);
                 runOnUiThread(() -> {
-                    contactsFromGateway = true;
                     setContactsDesc(true);
                     contacts = sorted;
                     renderContacts();
@@ -994,9 +1122,10 @@ public final class MainActivity extends Activity {
                 final WebApi.Gateway shown = gate;
                 runOnUiThread(() -> maybeShowSyncNotice(shown));
             }
-            List<JSONObject> sorted = ContactUtil.sort(contactStore.list());
+            List<JSONObject> local = contactStore.list();
+            for (JSONObject contact : local) tagContactSource(contact, "local");
+            List<JSONObject> sorted = ContactUtil.sort(local);
             runOnUiThread(() -> {
-                contactsFromGateway = false;
                 setContactsDesc(false);
                 contacts = sorted;
                 renderContacts();
@@ -1022,8 +1151,13 @@ public final class MainActivity extends Activity {
         if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) return;
         if (gate == WebApi.Gateway.OURS) return;
         syncNoticeShown = true;
-        Ui.infoDialog(this, "同步功能无法使用",
-                "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
+        if (gate == WebApi.Gateway.NOT_OURS) {
+            Ui.infoDialog(this, "同步已关闭",
+                    "当前网关不是 Lino 通话网关，已自动关闭网页电话同步；APP 功能正常使用，本地联系人和通话记录不受影响。");
+        } else {
+            Ui.infoDialog(this, "同步功能无法使用",
+                    "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
+        }
     }
 
     private boolean isRelay() {
@@ -1068,16 +1202,17 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         textParams.leftMargin = Ui.dp(this, 12);
-        // 姓名行：名字 + 来源标签（网关 / 本地）。
+        // 姓名行：名字 + 来源标签（网关 / 本地），来源是每条联系人自己的。
         LinearLayout nameRow = Ui.row(this);
         nameRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView nameView = Ui.label(this, name.isEmpty() ? "未知" : name, 17, Ui.TEXT, Gravity.START);
         nameRow.addView(nameView, Ui.weight());
-        TextView tag = Ui.label(this, contactsFromGateway ? "网关" : "本地", 11,
-                contactsFromGateway ? Ui.ACCENT : Ui.MUTED, Gravity.CENTER);
+        boolean fromGateway = "gateway".equals(contact.optString("source", ""));
+        TextView tag = Ui.label(this, fromGateway ? "网关" : "本地", 11,
+                fromGateway ? Ui.ACCENT : Ui.MUTED, Gravity.CENTER);
         tag.setPadding(Ui.dp(this, 6), Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 2));
         tag.setBackground(Ui.rounded(0, 10,
-                contactsFromGateway ? Ui.ACCENT : Ui.BORDER, 1, this));
+                fromGateway ? Ui.ACCENT : Ui.BORDER, 1, this));
         nameRow.addView(tag);
         text.addView(nameRow);
         for (String number : numbers) {
@@ -1123,27 +1258,36 @@ public final class MainActivity extends Activity {
         String name = contact.optString("name", "");
         List<String> numbers = ContactUtil.numbers(contact);
         RemoteHost host = hosts.active();
+        boolean fromGateway = "gateway".equals(contact.optString("source", ""));
         if (numbers.size() <= 1) {
             String number = numbers.isEmpty() ? "" : numbers.get(0);
             Ui.confirmDialog(this, "删除联系人？", "将删除联系人「" + name + "」。",
-                    "删除", () -> deleteContactFromStore(host, name, number));
+                    "删除", () -> deleteContactFromStore(host, name, number, fromGateway));
             return;
         }
         java.util.List<Ui.SheetItem> items = new java.util.ArrayList<>();
         for (String number : numbers) {
             items.add(new Ui.SheetItem("删除号码 " + number, false,
-                    () -> deleteContactFromStore(host, name, number)));
+                    () -> deleteContactFromStore(host, name, number, fromGateway)));
         }
         items.add(new Ui.SheetItem("删除整个联系人", true, () ->
                 Ui.confirmDialog(this, "删除联系人？",
                         "将删除联系人「" + name + "」的全部号码。",
-                        "删除", () -> deleteContactFromStore(host, name, ""))));
+                        "删除", () -> deleteContactFromStore(host, name, "", fromGateway))));
         Ui.sheetDialog(this, name, items);
     }
 
-    private void deleteContactFromStore(RemoteHost host, String name, String number) {
+    /** Deletes from the contact's own store (gateway vs local, from its
+     *  tag) — not from the global sync flag, so deleting a 本地 contact
+     *  while sync is on never touches the gateway. */
+    private void deleteContactFromStore(RemoteHost host, String name, String number,
+            boolean fromGateway) {
         new Thread(() -> {
-            if (useGatewayContacts(host)) {
+            if (fromGateway && host == null) {
+                runOnUiThread(() -> toast("删除失败，请重试"));
+                return;
+            }
+            if (fromGateway) {
                 try {
                     WebApi.deleteContact(host, name, number);
                 } catch (Exception failure) {
@@ -1274,6 +1418,20 @@ public final class MainActivity extends Activity {
             card.addView(Ui.label(this, host.modelLine().isEmpty()
                     ? host.addressLine() : host.modelLine() + "\n" + host.addressLine(),
                     12, Ui.MUTED, Gravity.START), Ui.top(this, 4));
+            String battery = host.batteryPercentText();
+            if (battery != null) {
+                LinearLayout batteryRow = Ui.row(this);
+                Ui.BatteryView batteryIcon = new Ui.BatteryView(this);
+                batteryIcon.setLevel(host.batteryPercent, host.batteryCharging);
+                batteryRow.addView(batteryIcon, new LinearLayout.LayoutParams(
+                        Ui.dp(this, 25), Ui.dp(this, 12)));
+                TextView batteryText = Ui.label(this, battery, 13, Ui.MUTED, Gravity.START);
+                LinearLayout.LayoutParams batteryTextParams = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                batteryTextParams.leftMargin = Ui.dp(this, 6);
+                batteryRow.addView(batteryText, batteryTextParams);
+                card.addView(batteryRow, Ui.top(this, 4));
+            }
             if (host.lastError != null && !host.lastError.isEmpty()) {
                 card.addView(Ui.label(this, host.lastError, 12, Ui.WARNING, Gravity.START),
                         Ui.top(this, 4));
@@ -1297,6 +1455,44 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** 网页电话同步卡片：开/关切换 + 立即同步。卡片建在 settingsPage()
+     *  里（不在 settingsPermissions 里），所以开/关按钮的状态由
+     *  refreshSyncToggle() 单独刷新，refreshSettings() 重建时碰不到它。 */
+    private LinearLayout buildSyncCard() {
+        LinearLayout syncCard = Ui.card(this);
+        syncCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
+        syncCard.addView(Ui.overline(this, "网页电话同步"));
+        syncCard.addView(Ui.label(this, "联系人和通话记录", 14, Ui.TEXT, Gravity.START),
+                Ui.top(this, 5));
+        syncCard.addView(Ui.description(this,
+                "与网页电话双向同步：联系人和通话记录两边保持一致。需要使用 Lino 通话网关插件；"
+                + "如果检测到网关不是 Lino 通话网关，会自动关闭同步，APP 功能正常使用。"),
+                Ui.top(this, 4));
+        LinearLayout syncRow = Ui.row(this);
+        syncOnBtn = Ui.secondaryButton(this, "开");
+        syncOnBtn.setOnClickListener(ignored -> setWebSync(true));
+        syncRow.addView(syncOnBtn, Ui.weightEnd(this));
+        syncOffBtn = Ui.secondaryButton(this, "关");
+        syncOffBtn.setOnClickListener(ignored -> setWebSync(false));
+        syncRow.addView(syncOffBtn, Ui.weightStart(this));
+        syncCard.addView(syncRow, Ui.top(this, 10));
+        LinearLayout syncNowRow = Ui.row(this);
+        TextView syncNowBtn = Ui.primaryButton(this, "立即同步", Ui.ACCENT);
+        syncNowBtn.setOnClickListener(ignored -> syncNow());
+        syncNowRow.addView(syncNowBtn, Ui.weight());
+        syncCard.addView(syncNowRow, Ui.top(this, 8));
+        refreshSyncToggle();
+        return syncCard;
+    }
+
+    /** 按当前同步开关刷新开/关按钮的高亮（卡片建成后或开关变化时调用）。 */
+    private void refreshSyncToggle() {
+        if (syncOnBtn == null || syncOffBtn == null) return;
+        boolean syncOn = Ui.webSyncEnabled(this);
+        syncOnBtn.setTextColor(syncOn ? Ui.ACCENT : Ui.TEXT);
+        syncOffBtn.setTextColor(!syncOn ? Ui.ACCENT : Ui.TEXT);
+    }
+
     private void refreshSettings() {
         if (settingsPermissions == null) return;
         settingsPermissions.removeAllViews();
@@ -1311,6 +1507,28 @@ public final class MainActivity extends Activity {
         settingsPermissions.addView(permissionRow("全屏来电", fullScreen,
                 "Android 14 特殊访问；未开启时显示可操作横幅", this::openFullScreenSettings),
                 Ui.top(this, 16));
+
+        LinearLayout themeCard = Ui.card(this);
+        themeCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
+        themeCard.addView(Ui.overline(this, "外观"));
+        themeCard.addView(Ui.label(this, "主题", 14, Ui.TEXT, Gravity.START), Ui.top(this, 5));
+        themeCard.addView(Ui.description(this, "自适应跟随系统深色模式。"), Ui.top(this, 4));
+        LinearLayout themeRow = Ui.row(this);
+        String currentTheme = Ui.themeMode(this);
+        TextView systemTheme = Ui.secondaryButton(this, "自适应");
+        systemTheme.setTextColor(Ui.THEME_SYSTEM.equals(currentTheme) ? Ui.ACCENT : Ui.TEXT);
+        systemTheme.setOnClickListener(ignored -> setTheme(Ui.THEME_SYSTEM));
+        themeRow.addView(systemTheme, Ui.weightEnd(this));
+        TextView lightTheme = Ui.secondaryButton(this, "浅色");
+        lightTheme.setTextColor(Ui.THEME_LIGHT.equals(currentTheme) ? Ui.ACCENT : Ui.TEXT);
+        lightTheme.setOnClickListener(ignored -> setTheme(Ui.THEME_LIGHT));
+        themeRow.addView(lightTheme, Ui.weightEnd(this));
+        TextView darkTheme = Ui.secondaryButton(this, "深色");
+        darkTheme.setTextColor(Ui.THEME_DARK.equals(currentTheme) ? Ui.ACCENT : Ui.TEXT);
+        darkTheme.setOnClickListener(ignored -> setTheme(Ui.THEME_DARK));
+        themeRow.addView(darkTheme, Ui.weightStart(this));
+        themeCard.addView(themeRow, Ui.top(this, 10));
+        settingsPermissions.addView(themeCard, Ui.top(this, 16));
 
         RemoteHost activeHost = hosts.active();
         LinearLayout modeCard = Ui.card(this);
@@ -1341,54 +1559,19 @@ public final class MainActivity extends Activity {
         modeCard.addView(modeRow, Ui.top(this, 10));
         settingsPermissions.addView(modeCard, Ui.top(this, 16));
 
-        LinearLayout themeCard = Ui.card(this);
-        themeCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
-        themeCard.addView(Ui.overline(this, "外观"));
-        themeCard.addView(Ui.label(this, "主题", 14, Ui.TEXT, Gravity.START), Ui.top(this, 5));
-        themeCard.addView(Ui.description(this, "自适应跟随系统深色模式。"), Ui.top(this, 4));
-        LinearLayout themeRow = Ui.row(this);
-        String currentTheme = Ui.themeMode(this);
-        TextView systemTheme = Ui.secondaryButton(this, "自适应");
-        systemTheme.setTextColor(Ui.THEME_SYSTEM.equals(currentTheme) ? Ui.ACCENT : Ui.TEXT);
-        systemTheme.setOnClickListener(ignored -> setTheme(Ui.THEME_SYSTEM));
-        themeRow.addView(systemTheme, Ui.weightEnd(this));
-        TextView lightTheme = Ui.secondaryButton(this, "浅色");
-        lightTheme.setTextColor(Ui.THEME_LIGHT.equals(currentTheme) ? Ui.ACCENT : Ui.TEXT);
-        lightTheme.setOnClickListener(ignored -> setTheme(Ui.THEME_LIGHT));
-        themeRow.addView(lightTheme, Ui.weightEnd(this));
-        TextView darkTheme = Ui.secondaryButton(this, "深色");
-        darkTheme.setTextColor(Ui.THEME_DARK.equals(currentTheme) ? Ui.ACCENT : Ui.TEXT);
-        darkTheme.setOnClickListener(ignored -> setTheme(Ui.THEME_DARK));
-        themeRow.addView(darkTheme, Ui.weightStart(this));
-        themeCard.addView(themeRow, Ui.top(this, 10));
-        settingsPermissions.addView(themeCard, Ui.top(this, 16));
-
-        LinearLayout syncCard = Ui.card(this);
-        syncCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
-        syncCard.addView(Ui.overline(this, "网页电话同步"));
-        syncCard.addView(Ui.label(this, "联系人和通话记录", 14, Ui.TEXT, Gravity.START),
+        // 手机通讯录导入：把本机通讯录的联系人一次性导入本地通讯录。
+        // （原先在 settingsPage() 里，现挪到这里，位于外观/连接模式之后。）
+        LinearLayout phoneBook = Ui.card(this);
+        phoneBook.addView(Ui.overline(this, "手机通讯录"));
+        phoneBook.addView(Ui.description(this, "把本机通讯录里的联系人导入到 App 的本地通讯录；"
+                + "已有号码会跳过，不会重复导入；导入的联系人只存本机，不会自动同步到网关。"),
                 Ui.top(this, 5));
-        syncCard.addView(Ui.description(this,
-                "与网页电话双向同步：联系人和通话记录两边保持一致。需要使用 Lino 通话网关插件；"
-                + "如果检测到网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。"),
-                Ui.top(this, 4));
-        LinearLayout syncRow = Ui.row(this);
-        boolean syncOn = Ui.webSyncEnabled(this);
-        TextView syncOnBtn = Ui.secondaryButton(this, "开");
-        syncOnBtn.setTextColor(syncOn ? Ui.ACCENT : Ui.TEXT);
-        syncOnBtn.setOnClickListener(ignored -> setWebSync(true));
-        syncRow.addView(syncOnBtn, Ui.weightEnd(this));
-        TextView syncOffBtn = Ui.secondaryButton(this, "关");
-        syncOffBtn.setTextColor(!syncOn ? Ui.ACCENT : Ui.TEXT);
-        syncOffBtn.setOnClickListener(ignored -> setWebSync(false));
-        syncRow.addView(syncOffBtn, Ui.weightStart(this));
-        syncCard.addView(syncRow, Ui.top(this, 10));
-        LinearLayout syncNowRow = Ui.row(this);
-        TextView syncNowBtn = Ui.primaryButton(this, "立即同步", Ui.ACCENT);
-        syncNowBtn.setOnClickListener(ignored -> syncNow());
-        syncNowRow.addView(syncNowBtn, Ui.weight());
-        syncCard.addView(syncNowRow, Ui.top(this, 8));
-        settingsPermissions.addView(syncCard, Ui.top(this, 16));
+        importButton = Ui.primaryButton(this,
+                importing ? "正在导入…" : "导入手机通讯录联系人", Ui.BLUE);
+        importButton.setEnabled(!importing);
+        importButton.setOnClickListener(ignored -> onImportContacts());
+        phoneBook.addView(importButton, Ui.top(this, 12));
+        settingsPermissions.addView(phoneBook, Ui.top(this, 16));
 
         LinearLayout service = Ui.card(this);
         service.addView(Ui.overline(this, "后台连接"));
@@ -1512,6 +1695,7 @@ public final class MainActivity extends Activity {
     /** 网页电话同步开关：开启时检测一次网关，告诉用户同步能不能用。 */
     private void setWebSync(boolean enabled) {
         Ui.setWebSyncEnabled(this, enabled);
+        refreshSyncToggle();
         refreshSettings();
         if (!enabled) {
             gatewayCallRecords = null;
@@ -1524,7 +1708,7 @@ public final class MainActivity extends Activity {
             return;
         }
         new Thread(() -> {
-            WebApi.Gateway gate = WebApi.checkGateway(host);
+            WebApi.Gateway gate = checkGatewayAndAutoOffSync(host);
             runOnUiThread(() -> {
                 if (gate == WebApi.Gateway.OURS) {
                     toast("已开启网页电话同步");
@@ -1532,6 +1716,9 @@ public final class MainActivity extends Activity {
                 } else if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) {
                     Ui.infoDialog(this, "同步暂不可用",
                             "当前通过 Relay 连接，无法访问网关，同步暂不可用。回到局域网后自动恢复。");
+                } else if (gate == WebApi.Gateway.NOT_OURS) {
+                    Ui.infoDialog(this, "同步已关闭",
+                            "当前网关不是 Lino 通话网关，已自动关闭网页电话同步；APP 功能正常使用，本地联系人和通话记录不受影响。");
                 } else {
                     Ui.infoDialog(this, "同步功能无法使用",
                             "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
@@ -1552,12 +1739,15 @@ public final class MainActivity extends Activity {
             return;
         }
         new Thread(() -> {
-            WebApi.Gateway gate = WebApi.checkGateway(host);
+            WebApi.Gateway gate = checkGatewayAndAutoOffSync(host);
             if (gate != WebApi.Gateway.OURS) {
                 runOnUiThread(() -> {
                     if (gate == WebApi.Gateway.UNREACHABLE && isRelay()) {
                         Ui.infoDialog(this, "同步暂不可用",
                                 "当前通过 Relay 连接，无法访问网关，同步暂不可用。回到局域网后自动恢复。");
+                    } else if (gate == WebApi.Gateway.NOT_OURS) {
+                        Ui.infoDialog(this, "同步已关闭",
+                                "当前网关不是 Lino 通话网关，已自动关闭网页电话同步；APP 功能正常使用，本地联系人和通话记录不受影响。");
                     } else {
                         Ui.infoDialog(this, "同步功能无法使用",
                                 "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
@@ -1568,19 +1758,62 @@ public final class MainActivity extends Activity {
             List<JSONObject> fetchedContacts;
             List<JSONObject> fetchedCalls;
             try {
-                fetchedContacts = ContactUtil.sort(WebApi.contacts(host));
+                fetchedContacts = WebApi.contacts(host);
                 fetchedCalls = WebApi.gatewayCalls(host);
             } catch (Exception failure) {
                 runOnUiThread(() -> toast("同步失败，请重试"));
                 return;
             }
+            // 立即同步时把本机联系人也上传到网关：网关已有的号码跳过，
+            // 单个失败不中断其余；本机联系人上传后仍保留在本地。
+            int uploaded = 0;
+            int skipped = 0;
+            int failed = 0;
+            java.util.Set<String> gatewayNumbers = new java.util.HashSet<>();
+            for (JSONObject contact : fetchedContacts) {
+                for (String number : ContactUtil.numbers(contact)) gatewayNumbers.add(number);
+            }
+            for (JSONObject contact : contactStore.list()) {
+                String name = contact.optString("name", "");
+                for (String number : ContactUtil.numbers(contact)) {
+                    if (gatewayNumbers.contains(number)) {
+                        skipped++;
+                        continue;
+                    }
+                    try {
+                        WebApi.addContact(host, name, number);
+                        gatewayNumbers.add(number);
+                        uploaded++;
+                    } catch (Exception failure) {
+                        failed++;
+                    }
+                }
+            }
+            // 上传后重拉一次网关通讯录（带上刚上传的），再按合并规则显示。
+            List<JSONObject> merged;
+            try {
+                merged = ContactUtil.sort(
+                        mergeContacts(WebApi.contacts(host), contactStore.list()));
+            } catch (Exception failure) {
+                merged = ContactUtil.sort(mergeContacts(fetchedContacts, contactStore.list()));
+            }
+            final List<JSONObject> shownContacts = merged;
+            final int up = uploaded;
+            final int skip = skipped;
+            final int fail = failed;
             runOnUiThread(() -> {
-                contacts = fetchedContacts;
+                contacts = shownContacts;
                 gatewayCallRecords = fetchedCalls;
                 lastRecentSignature = Integer.MIN_VALUE;
                 refreshCalls();
                 if (contactsContainer != null) renderContacts();
-                toast("同步完成");
+                int considered = up + skip + fail;
+                if (considered == 0) {
+                    toast("同步完成");
+                } else {
+                    toast("同步完成：上传 " + up + " 个本地联系人，跳过 " + skip + " 个重复"
+                            + (fail > 0 ? "，" + fail + " 个失败" : ""));
+                }
             });
         }, "airsim-sync-now").start();
     }
@@ -1645,6 +1878,59 @@ public final class MainActivity extends Activity {
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** 导入手机通讯录：权限只在点按钮时才要，启动时不问。 */
+    private void onImportContacts() {
+        if (importing) return;
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            requestPermissions(new String[]{Manifest.permission.READ_CONTACTS},
+                    REQUEST_IMPORT_CONTACTS);
+            return;
+        }
+        runContactImport();
+    }
+
+    private void runContactImport() {
+        if (importing) return;
+        importing = true;
+        if (importButton != null) {
+            importButton.setEnabled(false);
+            importButton.setText("正在导入…");
+        }
+        new Thread(() -> {
+            ContactImporter.Result result =
+                    ContactImporter.importFromSystem(this, contactStore);
+            runOnUiThread(() -> {
+                importing = false;
+                if (importButton != null) {
+                    importButton.setEnabled(true);
+                    importButton.setText("导入手机通讯录联系人");
+                }
+                if (result.total == 0) {
+                    toast("手机通讯录里没有带号码的联系人");
+                } else {
+                    toast("已导入 " + result.imported + " 个联系人，跳过 "
+                            + result.skipped + " 个（重复/无号码）");
+                }
+            });
+        }).start();
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions,
+            int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_IMPORT_CONTACTS) return;
+        if (grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            runContactImport();
+            return;
+        }
+        if (shouldShowRequestPermissionRationale(Manifest.permission.READ_CONTACTS)) {
+            toast("需要通讯录权限才能导入");
+        } else {
+            toast("请在系统设置里给 AirSIM 开通讯录权限");
+        }
+    }
+
     private void openAppDetails() {
         try {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -1690,7 +1976,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) {
-            return "0.1.12";
+            return "0.1.18";
         }
     }
 

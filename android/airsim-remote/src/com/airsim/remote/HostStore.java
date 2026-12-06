@@ -96,6 +96,14 @@ public final class HostStore {
                 host.manufacturer = health.manufacturer;
                 host.model = health.model;
                 host.phoneNumber = health.phoneNumber;
+                if (health.battery != null) {
+                    int percent = health.battery.optInt("percent", -1);
+                    if (percent >= 0 && percent <= 100) {
+                        host.batteryPercent = percent;
+                        host.batteryCharging = health.battery.optBoolean("charging", false);
+                        host.batteryAt = health.battery.optLong("observed_at_ms", 0);
+                    }
+                }
                 host.lastSeen = System.currentTimeMillis();
                 host.lastError = "";
             }
@@ -105,6 +113,22 @@ public final class HostStore {
 
     public void markSeen(String agentId) {
         updateError(agentId, "");
+    }
+
+    /** Records a successful health probe so the UI can show the cached
+     *  online state on the next process start (iOS-style) while the
+     *  first probe of the new process is still running. */
+    public void markOnline(String agentId, String transport) {
+        if (agentId == null || agentId.isBlank()) return;
+        synchronized (LOCK) {
+            List<RemoteHost> values = hosts();
+            for (RemoteHost host : values) {
+                if (!host.agentId.equals(agentId)) continue;
+                host.lastOnlineAt = System.currentTimeMillis();
+                host.lastTransport = "relay".equals(transport) ? "relay" : "lan";
+            }
+            write(values);
+        }
     }
 
     public void markError(String agentId, String error) {

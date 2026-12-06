@@ -24,6 +24,25 @@ public final class RemoteHost {
     public long clockOffsetSeconds;
     public long lastSeen;
     public String lastError;
+    /** Gateway battery sample: -1 = unknown, otherwise 0-100. */
+    public int batteryPercent = -1;
+    public boolean batteryCharging;
+    public long batteryAt;
+    /** Last successful health probe (epoch ms); 0 = never. */
+    public long lastOnlineAt;
+    /** Transport of the last successful probe: "lan" or "relay". */
+    public String lastTransport = "lan";
+    /** A cached online state is shown on launch only while it is this fresh
+     *  (same 5-minute window the iOS app uses for its stored health). */
+    public static final long LAST_ONLINE_FRESH_MS = 300_000;
+
+    /** True when the last successful probe is recent enough to stand in
+     *  for the live state while the first probe of a new process runs. */
+    public boolean lastOnlineFresh() {
+        if (lastOnlineAt <= 0) return false;
+        long age = System.currentTimeMillis() - lastOnlineAt;
+        return age >= 0 && age < LAST_ONLINE_FRESH_MS;
+    }
 
     public RemoteHost(String agentId, String host, int controlPort, int pcmPort, String secret) {
         this.agentId = agentId;
@@ -49,6 +68,22 @@ public final class RemoteHost {
 
     public String addressLine() {
         return host + ":" + controlPort + " / PCM " + pcmPort;
+    }
+
+    /** Battery line for the devices page, or null when the gateway gave no sample. */
+    public String batteryLine() {
+        if (batteryPercent < 0 || batteryPercent > 100) return null;
+        return batteryCharging
+                ? "电量 " + batteryPercent + "% · 充电中"
+                : "电量 " + batteryPercent + "%";
+    }
+
+    /** "88%" / "88% · 充电中", or null when unknown — the caption that
+     *  sits next to the battery icon in the header and on the devices
+     *  page (no “电量” prefix: the icon says it). */
+    public String batteryPercentText() {
+        if (batteryPercent < 0 || batteryPercent > 100) return null;
+        return batteryCharging ? batteryPercent + "% · 充电中" : batteryPercent + "%";
     }
 
     public byte[] secretBytes() {
@@ -98,6 +133,11 @@ public final class RemoteHost {
                 .put("connection_mode", connectionMode == null ? "auto" : connectionMode)
                 .put("clock_offset_s", clockOffsetSeconds)
                 .put("last_seen", lastSeen)
+                .put("battery_percent", batteryPercent)
+                .put("battery_charging", batteryCharging)
+                .put("battery_at", batteryAt)
+                .put("last_online_at", lastOnlineAt)
+                .put("last_transport", lastTransport == null ? "lan" : lastTransport)
                 .put("last_error", lastError == null ? "" : lastError);
     }
 
@@ -115,6 +155,11 @@ public final class RemoteHost {
         result.connectionMode = value.optString("connection_mode", "auto");
         result.clockOffsetSeconds = value.optLong("clock_offset_s", 0);
         result.lastSeen = value.optLong("last_seen", 0);
+        result.batteryPercent = value.optInt("battery_percent", -1);
+        result.batteryCharging = value.optBoolean("battery_charging", false);
+        result.batteryAt = value.optLong("battery_at", 0);
+        result.lastOnlineAt = value.optLong("last_online_at", 0);
+        result.lastTransport = value.optString("last_transport", "lan");
         result.lastError = value.optString("last_error", "");
         return result;
     }
