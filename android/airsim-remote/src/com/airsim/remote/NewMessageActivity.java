@@ -17,9 +17,11 @@ import android.widget.Toast;
 
 /** New SMS compose page (opened from the SMS tab's floating "+").
  *  Recipient + content + Send, styled like the system messaging app.
- *  No SIM-slot row: the gateway has a single SIM, so there is nothing
- *  to choose. After a successful send, the conversation with that peer
- *  opens so the sent message is visible. */
+ *  v31: a SIM picker row (SIM 1 / SIM 2) shows above Send when the
+ *  paired device reports more than one SIM slot in /v1/health; the
+ *  choice is sent as sim_account. Single-SIM devices keep the old
+ *  behaviour (no sim_account). After a successful send, the
+ *  conversation with that peer opens so the sent message is visible. */
 public final class NewMessageActivity extends Activity {
     private MessageStore messages;
     private HostStore hosts;
@@ -28,6 +30,8 @@ public final class NewMessageActivity extends Activity {
     private TextView counter;
     private TextView send;
     private boolean sending;
+    private LinearLayout simPickerRow;
+    private java.util.List<TextView> simPickerButtons;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -84,6 +88,11 @@ public final class NewMessageActivity extends Activity {
         contentCard.addView(counter, Ui.top(this, 6));
         body.addView(contentCard, Ui.top(this, 12));
 
+        simPickerRow = Ui.row(this);
+        simPickerButtons = new java.util.ArrayList<>();
+        body.addView(simPickerRow, Ui.top(this, 12));
+        refreshSimPicker();
+
         send = Ui.primaryButton(this, "发送", Ui.ACCENT);
         send.setOnClickListener(ignored -> sendMessage());
         body.addView(send, Ui.top(this, 16));
@@ -115,6 +124,35 @@ public final class NewMessageActivity extends Activity {
         send.setTextColor(ready ? Color.WHITE : Ui.MUTED);
     }
 
+    /** v31: 新短信页的 SIM 选择器，与拨号页共用 SimSlots 的选择；
+     *  只有设备上报多卡时显示，单卡时隐藏。 */
+    private void refreshSimPicker() {
+        if (simPickerRow == null) return;
+        simPickerRow.removeAllViews();
+        if (simPickerButtons == null) simPickerButtons = new java.util.ArrayList<>();
+        simPickerButtons.clear();
+        java.util.List<SimSlots.Slot> slots = SimSlots.available();
+        if (slots.size() <= 1) {
+            simPickerRow.setVisibility(android.view.View.GONE);
+            return;
+        }
+        simPickerRow.setVisibility(android.view.View.VISIBLE);
+        RemoteHost host = hosts.active();
+        String agentId = host == null ? null : host.agentId;
+        String selected = SimSlots.selectedSim(this, agentId);
+        for (int i = 0; i < slots.size(); i++) {
+            SimSlots.Slot slot = slots.get(i);
+            TextView btn = Ui.secondaryButton(this, slot.label);
+            btn.setTextColor(slot.id.equals(selected) ? Ui.ACCENT : Ui.TEXT);
+            btn.setOnClickListener(ignored -> {
+                SimSlots.setSelectedSim(this, agentId, slot.id);
+                refreshSimPicker();
+            });
+            simPickerRow.addView(btn, i == 0 ? Ui.weightEnd(this) : Ui.weightStart(this));
+            simPickerButtons.add(btn);
+        }
+    }
+
     private void sendMessage() {
         if (sending) return;
         String peer = recipient.getText().toString().trim();
@@ -138,11 +176,12 @@ public final class NewMessageActivity extends Activity {
         send.setTextColor(Ui.MUTED);
         boolean relay = "relay".equals(RemoteState.transport)
                 || (host.hasRelay() && host.relayPreferred());
+        String simAccount = SimSlots.selectedSim(this, host.agentId);
         new Thread(() -> {
             String error = "";
             try {
-                if (relay) new RelayApi(host).sendSms(host.agentId, peer, body);
-                else new AirSIMApi(host).sendSms(peer, body);
+                if (relay) new RelayApi(host).sendSms(host.agentId, peer, body, simAccount);
+                else new AirSIMApi(host).sendSms(peer, body, simAccount);
             } catch (Exception failure) {
                 error = failure.getMessage() == null ? "短信发送失败" : failure.getMessage();
             }

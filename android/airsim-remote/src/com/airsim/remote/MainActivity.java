@@ -76,6 +76,8 @@ public final class MainActivity extends Activity {
     private String callFilter = "all";
     private EditText dialNumber;
     private TextView dialButton;
+    private LinearLayout simPickerRow;
+    private java.util.List<TextView> simPickerButtons;
     private LinearLayout threadsContainer;
     private LinearLayout contactsContainer;
     private TextView contactsDesc;
@@ -228,6 +230,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (target == Page.CALLS) {
             lastRecentSignature = Integer.MIN_VALUE;
+            refreshSimPicker();
             fetchGatewayCalls();
         } else if (target == Page.MESSAGES) {
             lastMessagesSignature = null;
@@ -238,6 +241,14 @@ public final class MainActivity extends Activity {
             refreshDevices();
         } else if (target == Page.SETTINGS) {
             refreshSettings();
+            // v31: 打开设置页时也跑一次网关检测——之前只在通话/联系人页
+            // 检测，NOT_OURS 时同步开关不会自动翻到关，仍显示开。检测
+            // 在后台跑，NOT_OURS 时 applySyncAutoOff 会把开关翻到关。
+            RemoteHost host = hosts.active();
+            if (host != null && Ui.webSyncEnabled(this)) {
+                new Thread(() -> checkGatewayAndAutoOffSync(host),
+                        "airsim-settings-gateway-check").start();
+            }
         }
         refreshHeader();
         refreshPage();
@@ -281,12 +292,16 @@ public final class MainActivity extends Activity {
         dial.addView(Ui.overline(this, "拨号"));
         dialNumber = Ui.input(this, "输入电话号码", android.text.InputType.TYPE_CLASS_PHONE);
         dial.addView(dialNumber, Ui.top(this, 8));
+        simPickerRow = Ui.row(this);
+        simPickerButtons = new java.util.ArrayList<>();
+        dial.addView(simPickerRow, Ui.top(this, 10));
         dialButton = Ui.primaryButton(this, "通过已配对设备拨号", Ui.BLUE);
         dialButton.setOnClickListener(ignored -> startDial());
         dial.addView(dialButton, Ui.top(this, 12));
         dial.addView(Ui.description(this, "通话由已配对设备的运营商 SIM 完成；"
                 + "音频走同一 Wi-Fi 的 VoWLAN。"), Ui.top(this, 8));
         root.addView(dial, Ui.top(this, 10));
+        refreshSimPicker();
 
         // 通话记录标题行：左侧标题，右侧“清空”一键清除全部记录。
         LinearLayout recentHeader = Ui.row(this);
@@ -1152,12 +1167,24 @@ public final class MainActivity extends Activity {
         if (gate == WebApi.Gateway.OURS) return;
         syncNoticeShown = true;
         if (gate == WebApi.Gateway.NOT_OURS) {
-            Ui.infoDialog(this, "同步已关闭",
+            showSyncOffDialog("同步已关闭",
                     "当前网关不是 Lino 通话网关，已自动关闭网页电话同步；APP 功能正常使用，本地联系人和通话记录不受影响。");
         } else {
-            Ui.infoDialog(this, "同步功能无法使用",
+            showSyncOffDialog("同步功能无法使用",
                     "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
         }
+    }
+
+    /** v32: 同步不可用弹窗（带“关闭同步”按钮）。点“关闭同步”就把
+     *  网页电话同步开关关掉并刷新开关状态；点“知道了”只关弹窗。 */
+    private void showSyncOffDialog(String title, String message) {
+        Ui.syncOffDialog(this, title, message, () -> {
+            Ui.setWebSyncEnabled(this, false);
+            gatewayCallRecords = null;
+            refreshSyncToggle();
+            if (page == Page.SETTINGS) refreshSettings();
+            toast("已关闭网页电话同步");
+        });
     }
 
     private boolean isRelay() {
@@ -1493,6 +1520,36 @@ public final class MainActivity extends Activity {
         syncOffBtn.setTextColor(!syncOn ? Ui.ACCENT : Ui.TEXT);
     }
 
+    /** v31: 拨号页的 SIM 选择器。设备上报多于一个 SIM 卡槽时才显示，
+     *  否则隐藏（单卡设备不发送 sim_account）。按钮文案用网关上报的
+     *  label（SIM 1 / SIM 2），选中项用主题色高亮。 */
+    private void refreshSimPicker() {
+        if (simPickerRow == null) return;
+        simPickerRow.removeAllViews();
+        if (simPickerButtons == null) simPickerButtons = new java.util.ArrayList<>();
+        simPickerButtons.clear();
+        java.util.List<SimSlots.Slot> slots = SimSlots.available();
+        if (slots.size() <= 1) {
+            simPickerRow.setVisibility(android.view.View.GONE);
+            return;
+        }
+        simPickerRow.setVisibility(android.view.View.VISIBLE);
+        RemoteHost host = hosts.active();
+        String agentId = host == null ? null : host.agentId;
+        String selected = SimSlots.selectedSim(this, agentId);
+        for (int i = 0; i < slots.size(); i++) {
+            SimSlots.Slot slot = slots.get(i);
+            TextView btn = Ui.secondaryButton(this, slot.label);
+            btn.setTextColor(slot.id.equals(selected) ? Ui.ACCENT : Ui.TEXT);
+            btn.setOnClickListener(ignored -> {
+                SimSlots.setSelectedSim(this, agentId, slot.id);
+                refreshSimPicker();
+            });
+            simPickerRow.addView(btn, i == 0 ? Ui.weightEnd(this) : Ui.weightStart(this));
+            simPickerButtons.add(btn);
+        }
+    }
+
     private void refreshSettings() {
         if (settingsPermissions == null) return;
         settingsPermissions.removeAllViews();
@@ -1620,14 +1677,15 @@ public final class MainActivity extends Activity {
         dialButton.setText("正在拨号…");
         String operationId = UUID.randomUUID().toString().toLowerCase();
         boolean relay = shouldUseRelay(host);
+        String simAccount = SimSlots.selectedSim(this, host.agentId);
         new Thread(() -> {
             String error = "";
             RelayApi.RelayCall relayCall = null;
             try {
                 if (relay) {
-                    relayCall = new RelayApi(host).dial(host.agentId, number);
+                    relayCall = new RelayApi(host).dial(host.agentId, number, simAccount);
                 } else {
-                    new AirSIMApi(host).dial(number, operationId, "");
+                    new AirSIMApi(host).dial(number, operationId, simAccount);
                 }
             } catch (Exception failure) {
                 error = failure.getMessage() == null ? "拨号失败" : failure.getMessage();
@@ -1717,10 +1775,10 @@ public final class MainActivity extends Activity {
                     Ui.infoDialog(this, "同步暂不可用",
                             "当前通过 Relay 连接，无法访问网关，同步暂不可用。回到局域网后自动恢复。");
                 } else if (gate == WebApi.Gateway.NOT_OURS) {
-                    Ui.infoDialog(this, "同步已关闭",
+                    showSyncOffDialog("同步已关闭",
                             "当前网关不是 Lino 通话网关，已自动关闭网页电话同步；APP 功能正常使用，本地联系人和通话记录不受影响。");
                 } else {
-                    Ui.infoDialog(this, "同步功能无法使用",
+                    showSyncOffDialog("同步功能无法使用",
                             "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
                 }
             });
@@ -1746,10 +1804,10 @@ public final class MainActivity extends Activity {
                         Ui.infoDialog(this, "同步暂不可用",
                                 "当前通过 Relay 连接，无法访问网关，同步暂不可用。回到局域网后自动恢复。");
                     } else if (gate == WebApi.Gateway.NOT_OURS) {
-                        Ui.infoDialog(this, "同步已关闭",
+                        showSyncOffDialog("同步已关闭",
                                 "当前网关不是 Lino 通话网关，已自动关闭网页电话同步；APP 功能正常使用，本地联系人和通话记录不受影响。");
                     } else {
-                        Ui.infoDialog(this, "同步功能无法使用",
+                        showSyncOffDialog("同步功能无法使用",
                                 "当前网关不是 Lino 通话网关，APP 功能正常使用，同步功能无法使用。");
                     }
                 });

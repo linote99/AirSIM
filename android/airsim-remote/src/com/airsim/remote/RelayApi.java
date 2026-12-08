@@ -92,6 +92,13 @@ public final class RelayApi {
     }
 
     public RelayCall dial(String agentId, String number) throws Exception {
+        return dial(agentId, number, "");
+    }
+
+    /** v31: simAccount is forwarded as sim_account when set (upstream
+     *  R21 cloud send/dial commands accept it; older relays ignore it
+     *  and use the default SIM). */
+    public RelayCall dial(String agentId, String number, String simAccount) throws Exception {
         String commandId = UUID.randomUUID().toString().toLowerCase();
         JSONObject payload = auth()
                 .put("command_id", commandId)
@@ -99,6 +106,7 @@ public final class RelayApi {
                 .put("target_agent_id", agentId)
                 .put("number", number)
                 .put("media_transport", "legacy_pcm");
+        if (simAccount != null && !simAccount.isEmpty()) payload.put("sim_account", simAccount);
         JSONObject response = post("/v1/commands/enqueue", payload, 15_000);
         JSONObject call = response.optJSONObject("call");
         if (call == null) {
@@ -112,6 +120,11 @@ public final class RelayApi {
     }
 
     public String sendSms(String agentId, String number, String message) throws Exception {
+        return sendSms(agentId, number, message, "");
+    }
+
+    /** v31: simAccount is forwarded as sim_account when set. */
+    public String sendSms(String agentId, String number, String message, String simAccount) throws Exception {
         String commandId = UUID.randomUUID().toString().toLowerCase();
         JSONObject payload = auth()
                 .put("command_id", commandId)
@@ -119,6 +132,7 @@ public final class RelayApi {
                 .put("target_agent_id", agentId)
                 .put("number", number)
                 .put("message", message);
+        if (simAccount != null && !simAccount.isEmpty()) payload.put("sim_account", simAccount);
         post("/v1/commands/enqueue", payload, 15_000);
         return commandId;
     }

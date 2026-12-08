@@ -169,7 +169,15 @@ public final class AirSIMApi {
     }
 
     public JSONObject sendSms(String phone, String message) throws Exception {
+        return sendSms(phone, message, "");
+    }
+
+    /** v31: simAccount is the sim_slots id from /v1/health ("" = device
+     *  default). Sent as sim_account, the upstream field the device
+     *  uses to pick the sending SIM. */
+    public JSONObject sendSms(String phone, String message, String simAccount) throws Exception {
         JSONObject payload = new JSONObject().put("phone", phone).put("message", message);
+        if (simAccount != null && !simAccount.isEmpty()) payload.put("sim_account", simAccount);
         return object(signed("POST", "/api/sms/send",
                 payload.toString().getBytes(StandardCharsets.UTF_8), 80_000));
     }

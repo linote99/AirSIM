@@ -435,6 +435,52 @@ public final class Ui {
     }
 
     /** MIUI-style info dialog: title + message, one "知道了" button. */
+    /** v32: 同步不可用时的双按钮弹窗。除了“知道了”，多一个“关闭同步”：
+     *  点了就把网页电话同步开关关掉（onTurnOff 回调），再关弹窗。
+     *  “知道了”只关弹窗，不动开关。 */
+    public static void syncOffDialog(Activity activity, String title, String message,
+                                     Runnable onTurnOff) {
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(rounded(SURFACE, 24, 0, 0, activity));
+        root.setPadding(dp(activity, 20), dp(activity, 18), dp(activity, 20), dp(activity, 12));
+        TextView titleView = label(activity, title, 17, TEXT, Gravity.START);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(titleView);
+        TextView messageView = label(activity, message, 14, MUTED, Gravity.START);
+        root.addView(messageView, top(activity, 8));
+        LinearLayout buttons = row(activity);
+        buttons.setGravity(Gravity.END);
+        TextView off = label(activity, "关闭同步", 15, ACCENT, Gravity.CENTER);
+        off.setTypeface(Typeface.DEFAULT_BOLD);
+        off.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        off.setClickable(true);
+        off.setFocusable(true);
+        off.setOnClickListener(ignored -> {
+            if (onTurnOff != null) onTurnOff.run();
+            dialog.dismiss();
+        });
+        buttons.addView(off);
+        TextView ok = label(activity, "知道了", 15, ACCENT, Gravity.CENTER);
+        ok.setTypeface(Typeface.DEFAULT_BOLD);
+        ok.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+        ok.setClickable(true);
+        ok.setFocusable(true);
+        ok.setOnClickListener(ignored -> dialog.dismiss());
+        buttons.addView(ok);
+        root.addView(buttons, top(activity, 14));
+        dialog.setContentView(root);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int width = (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.85);
+            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dialog.show();
+    }
+
     public static void infoDialog(Activity activity, String title, String message) {
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
