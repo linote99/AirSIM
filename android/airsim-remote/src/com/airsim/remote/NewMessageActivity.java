@@ -180,8 +180,13 @@ public final class NewMessageActivity extends Activity {
         new Thread(() -> {
             String error = "";
             try {
-                if (relay) new RelayApi(host).sendSms(host.agentId, peer, body, simAccount);
-                else new AirSIMApi(host).sendSms(peer, body, simAccount);
+                if (relay) {
+                    new RelayApi(host).sendSms(host.agentId, peer, body, simAccount);
+                    DebugLog.log(this, "sms", "sent relay to=" + DebugLog.mask(peer));
+                } else {
+                    new AirSIMApi(host).sendSms(peer, body, simAccount);
+                    DebugLog.log(this, "sms", "sent lan to=" + DebugLog.mask(peer));
+                }
             } catch (Exception failure) {
                 error = failure.getMessage() == null ? "短信发送失败" : failure.getMessage();
             }

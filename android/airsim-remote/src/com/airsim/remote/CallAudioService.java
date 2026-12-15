@@ -14,6 +14,7 @@ import java.util.concurrent.Executors;
 
 /** Foreground microphone service so remote call audio survives screen lock. */
 public final class CallAudioService extends Service {
+    public static final String EXTRA_PREWARM = "prewarm";
     public static final String EXTRA_HOST_ID = "host_id";
     public static final String EXTRA_CALL_ID = "call_id";
     public static final String EXTRA_RELAY_CALL_UUID = "relay_call_uuid";
@@ -30,6 +31,8 @@ public final class CallAudioService extends Service {
     private volatile String currentHostId = "";
     private volatile String currentCallId = "";
     private volatile boolean foregroundReady;
+    private volatile int foregroundType;
+    private static volatile boolean micForeground;
 
     public static void start(Context context, String hostId, String callId) {
         Intent intent = new Intent(context, CallAudioService.class)
@@ -40,7 +43,59 @@ public final class CallAudioService extends Service {
         } catch (RuntimeException error) {
             android.util.Log.w("AirSIMRemote", "audio service start deferred: "
                     + error.getClass().getSimpleName());
+            DebugLog.log(context, "audio", "service start deferred", error);
         }
+    }
+
+    /**
+     * v48: establish the microphone foreground service early --
+     * at ringing / dialing / answer time, while Telecom still
+     * grants the app an exemption window. Starting it only once
+     * the gateway reports active (seconds later, system in-call
+     * UI in front, app backgrounded) got the microphone type
+     * rejected on ColorOS ("app must be in the eligible state"),
+     * the remoteMessaging fallback then had its mic silenced by
+     * the OS: uplink frames flowed but were all zero
+     * (windowPeak=0 for the whole call). Prewarming only holds
+     * the FGS; the PCM session still starts on active.
+     */
+    public static void prewarm(Context context) {
+        // v49: always send; onStartCommand retries the microphone
+        // upgrade while not yet micForeground (e.g. from the
+        // transparent MicHoldActivity while the app is visible).
+        Intent intent = new Intent(context, CallAudioService.class)
+                .putExtra(EXTRA_PREWARM, true);
+        try {
+            context.startForegroundService(intent);
+            DebugLog.log(context, "audio", "prewarm requested");
+            if (!micForeground
+                    && !(context instanceof MicHoldActivity)) {
+                launchMicTrampoline(context);
+            }
+        } catch (RuntimeException error) {
+            DebugLog.log(context, "audio", "prewarm deferred", error);
+        }
+    }
+
+    /** v49: brief transparent activity so the app is visible
+     *  while the microphone FGS type is established. */
+    public static void launchMicTrampoline(Context context) {
+        try {
+            Intent trampoline = new Intent(context,
+                    MicHoldActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            context.startActivity(trampoline);
+            DebugLog.log(context, "audio",
+                    "mic trampoline launch requested");
+        } catch (RuntimeException error) {
+            DebugLog.log(context, "audio",
+                    "mic trampoline launch failed", error);
+        }
+    }
+
+    public static boolean micForeground() {
+        return micForeground;
     }
 
     public static void startRelay(Context context, String hostId, String callId,
@@ -58,11 +113,16 @@ public final class CallAudioService extends Service {
         } catch (RuntimeException error) {
             android.util.Log.w("AirSIMRemote", "relay audio service start deferred: "
                     + error.getClass().getSimpleName());
+            DebugLog.log(context, "audio", "relay service start deferred", error);
         }
     }
 
     public static void stop(Context context) {
-        context.stopService(new Intent(context, CallAudioService.class));
+        try {
+            context.stopService(new Intent(context, CallAudioService.class));
+        } catch (RuntimeException error) {
+            DebugLog.log(context, "audio", "stop failed", error);
+        }
     }
 
     public static boolean isRunning() {
@@ -97,28 +157,75 @@ public final class CallAudioService extends Service {
         super.onCreate();
         instance = this;
         CallNotifier.ensureChannels(this);
-        Notification notification = genericNotification();
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(CallNotifier.AUDIO_ID, notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
-            } else if (Build.VERSION.SDK_INT >= 30) {
-                startForeground(CallNotifier.AUDIO_ID, notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-            } else {
-                startForeground(CallNotifier.AUDIO_ID, notification);
+        enterForeground(genericNotification());
+    }
+
+    /**
+     * v48: try phoneCall|microphone first -- with an active
+     * Telecom call (managed account, MANAGE_OWN_CALLS held) the
+     * phoneCall type is the VoIP exemption path and should also
+     * satisfy the microphone type's eligible-state requirement.
+     * Then microphone alone, phoneCall alone, and only as a
+     * last resort remoteMessaging (mic may be silenced; logged
+     * loudly and retried on every onStartCommand).
+     */
+    private void enterForeground(Notification notification) {
+        int mic = Build.VERSION.SDK_INT >= 30
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE : 0;
+        int call = Build.VERSION.SDK_INT >= 34
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL : 0;
+        int msg = Build.VERSION.SDK_INT >= 34
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING : 0;
+        int[] attempts = {call | mic, mic, call, msg, 0};
+        String[] names = {"phoneCall|microphone", "microphone",
+                "phoneCall", "remoteMessaging", "none"};
+        for (int i = 0; i < attempts.length; i++) {
+            if (attempts[i] == 0 && i < attempts.length - 1) continue;
+            try {
+                if (Build.VERSION.SDK_INT >= 34 && attempts[i] != 0) {
+                    startForeground(CallNotifier.AUDIO_ID, notification,
+                            attempts[i]);
+                } else if (Build.VERSION.SDK_INT >= 30
+                        && attempts[i] != 0) {
+                    startForeground(CallNotifier.AUDIO_ID, notification,
+                            attempts[i]);
+                } else {
+                    startForeground(CallNotifier.AUDIO_ID, notification);
+                }
+                foregroundReady = true;
+                foregroundType = attempts[i];
+                micForeground = mic != 0 && (attempts[i] & mic) != 0;
+                DebugLog.log(this, "audio", "foreground ok type="
+                        + names[i] + " micForeground=" + micForeground
+                        + (micForeground ? ""
+                                : " WARNING mic may be silenced, uplink"
+                                        + " windowPeak will stay 0"));
+                return;
+            } catch (RuntimeException error) {
+                DebugLog.log(this, "audio", "foreground type "
+                        + names[i] + " rejected", error);
             }
-            foregroundReady = true;
-        } catch (RuntimeException error) {
-            android.util.Log.w("AirSIMRemote", "audio foreground rejected: "
-                    + error.getClass().getSimpleName());
-            stopSelf();
         }
+        DebugLog.log(this, "audio",
+                "all foreground types rejected, stopping");
+        stopSelf();
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || !foregroundReady) return START_NOT_STICKY;
+        if (!micForeground) {
+            // Eligibility can appear once the Telecom call is
+            // active; retry the microphone type on each start.
+            DebugLog.log(this, "audio",
+                    "retrying microphone foreground upgrade");
+            enterForeground(genericNotification());
+        }
+        if (intent.getBooleanExtra(EXTRA_PREWARM, false)
+                && intent.getStringExtra(EXTRA_HOST_ID) == null) {
+            DebugLog.log(this, "audio", "prewarm holding foreground"
+                    + " micForeground=" + micForeground);
+            return START_NOT_STICKY;
+        }
         String hostId = intent.getStringExtra(EXTRA_HOST_ID);
         String callId = intent.getStringExtra(EXTRA_CALL_ID);
         RemoteHost host = findHost(hostId);
@@ -126,13 +233,24 @@ public final class CallAudioService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (host.agentId.equals(currentHostId) && callId != null
-                && callId.equals(currentCallId) && session != null) {
-            updateNotification(host, callId);
+        if (session != null && host.agentId.equals(currentHostId)) {
+            // v47: system UI and the (formerly double-popped) app
+            // page can both start audio, sometimes under different
+            // call ids (id changes on answer). Replacing the live
+            // session tore down the uplink mid-call; keep the
+            // running session for the same host.
+            DebugLog.log(this, "audio", "session start ignored, already"
+                    + " running currentCallId=" + currentCallId
+                    + " requestedCallId=" + callId);
+            updateNotification(host, currentCallId);
             return START_NOT_STICKY;
         }
+        DebugLog.log(this, "audio", "session start relay="
+                + (intent.getStringExtra(EXTRA_RELAY_CALL_UUID) != null));
         currentHostId = host.agentId;
         currentCallId = callId == null ? "" : callId;
+        DebugLog.log(this, "audio", "session start mutedBefore=" + muted
+                + " speakerBefore=" + speaker + " (reset to unmuted)");
         muted = false;
         speaker = false;
         audioState = "正在连接";
@@ -167,6 +285,8 @@ public final class CallAudioService extends Service {
                     @Override public void onError(String message) {
                         audioState = message == null ? "音频不可用" : message;
                         android.util.Log.w("AirSIMRemote", "audio session failed: " + audioState);
+                        DebugLog.log(CallAudioService.this, "audio",
+                                "session error " + audioState);
                     }
                 });
         created.setMuted(muted);

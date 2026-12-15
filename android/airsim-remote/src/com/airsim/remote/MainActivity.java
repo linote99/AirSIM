@@ -41,6 +41,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_PERMISSIONS = 200;
     private static final int REQUEST_AUDIO = 201;
     private static final int REQUEST_IMPORT_CONTACTS = 202;
+    private static final int REQUEST_EXPORT_LOG = 203;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTask = new Runnable() {
         @Override public void run() {
@@ -96,6 +97,8 @@ public final class MainActivity extends Activity {
     private String lastMessagesSignature;
     private int lastRecentSignature = Integer.MIN_VALUE;
     private String openedIncomingCall = "";
+    private int aboutTapCount;
+    private long aboutLastTapAt;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -109,6 +112,9 @@ public final class MainActivity extends Activity {
         Ui.applySystemBarTheme(this);
         showPage(Page.CALLS);
         requestInitialPermissions();
+        // Refresh the system phone-account label/address (device name,
+        // number) when system-dialer integration is on.
+        if (SystemDialer.enabled(this)) SystemDialer.registerAccount(this);
         if (hosts.active() != null) RemoteConnectionService.start(this);
         if (getIntent() != null && "messages".equals(getIntent().getStringExtra("page"))) {
             showPage(Page.MESSAGES);
@@ -298,7 +304,7 @@ public final class MainActivity extends Activity {
         simPickerRow = Ui.row(this);
         simPickerButtons = new java.util.ArrayList<>();
         dial.addView(simPickerRow, Ui.top(this, 10));
-        dialButton = Ui.primaryButton(this, "通过已配对设备拨号", Ui.BLUE);
+        dialButton = Ui.primaryButton(this, dialButtonLabel(), Ui.BLUE);
         dialButton.setOnClickListener(ignored -> startDial());
         dial.addView(dialButton, Ui.top(this, 12));
         dial.addView(Ui.description(this, "通话由已配对设备的运营商 SIM 完成；"
@@ -439,17 +445,8 @@ public final class MainActivity extends Activity {
         root.addView(settingsPermissions, Ui.top(this, 8));
 
         // 网页电话同步卡片（原先在 settingsPermissions 里，现挪到这里，
-        // 位于手机通讯录之后、关于之前；开/关状态由 refreshSyncToggle 刷新）。
+        // 位于手机通讯录之后、UI优化之前；开/关状态由 refreshSyncToggle 刷新）。
         root.addView(buildSyncCard(), Ui.top(this, 18));
-
-        LinearLayout about = Ui.card(this);
-        about.addView(Ui.overline(this, "关于"));
-        about.addView(Ui.label(this, "AirSIM 远程客户端", 17, Ui.TEXT, Gravity.START),
-                Ui.top(this, 5));
-        about.addView(Ui.description(this, "版本 " + versionName()
-                + " · 通过 VoWLAN 控制已配对设备\n"
-                + "不承载 SIM、不读取本机短信、不替代紧急呼叫。"), Ui.top(this, 5));
-        root.addView(about, Ui.top(this, 18));
 
         // UI优化卡片（和“关于”一样有框）：简单注明优化内容，底部保留两个链接
         LinearLayout uiCard = Ui.card(this);
@@ -468,6 +465,18 @@ public final class MainActivity extends Activity {
         links.addView(lino, Ui.weight());
         uiCard.addView(links, Ui.top(this, 12));
         root.addView(uiCard, Ui.top(this, 18));
+        LinearLayout about = Ui.card(this);
+        about.addView(Ui.overline(this, "关于"));
+        about.addView(Ui.label(this, "AirSIM 远程客户端", 17, Ui.TEXT, Gravity.START),
+                Ui.top(this, 5));
+        about.addView(Ui.description(this, "版本 " + versionName()
+                + " · 通过 VoWLAN 控制已配对设备\n"
+                + "不承载 SIM、不读取本机短信、不替代紧急呼叫。"), Ui.top(this, 5));
+        about.setClickable(true);
+        about.setFocusable(true);
+        about.setOnClickListener(ignored -> onAboutTapped());
+        root.addView(about, Ui.top(this, 18));
+
         return Ui.scroll(this, root);
     }
 
@@ -549,11 +558,25 @@ public final class MainActivity extends Activity {
             headerBatteryIcon.setVisibility(View.GONE);
             headerBatteryText.setVisibility(View.GONE);
         }
+        // v47: with the managed account enabled the system incoming
+        // UI owns the call; auto-opening the in-app page here (a
+        // leftover from the v38 self-managed mode) double-popped
+        // both interfaces. Only pop the app page when system
+        // dialer is off / account not enabled (fallback UI).
         if (active != null && active.ringing() && !active.id.equals(openedIncomingCall)) {
             openedIncomingCall = active.id;
-            startActivity(new Intent(this, CallActivity.class)
-                    .putExtra(CallActivity.EXTRA_HOST_ID, host.agentId)
-                    .putExtra(CallActivity.EXTRA_CALL_ID, active.id));
+            if (SystemDialer.active(this)) {
+                DebugLog.log(this, "incoming",
+                        "app incoming UI suppressed (system UI owns call)"
+                        + " number=" + DebugLog.mask(active.number));
+            } else {
+                DebugLog.log(this, "incoming",
+                        "app incoming UI shown number="
+                        + DebugLog.mask(active.number));
+                startActivity(new Intent(this, CallActivity.class)
+                        .putExtra(CallActivity.EXTRA_HOST_ID, host.agentId)
+                        .putExtra(CallActivity.EXTRA_CALL_ID, active.id));
+            }
         } else if (active == null || !active.ringing()) {
             openedIncomingCall = "";
         }
@@ -1722,6 +1745,172 @@ public final class MainActivity extends Activity {
         reconnect.setOnClickListener(ignored -> restartConnection());
         service.addView(reconnect, Ui.top(this, 10));
         settingsPermissions.addView(service, Ui.top(this, 16));
+
+        settingsPermissions.addView(buildSystemDialerCard(), Ui.top(this, 16));
+    }
+
+    /** 系统拨号接入卡片（v40 root 启用 managed 账户）：开关 + 状态 +
+     *  root 启用/还原。ColorOS 没有「通话账户」设置界面，managed 账户
+     *  靠 root 改 Telecom 注册表 enabled 启用；启用后系统拨号盘可选
+     *  AirSIM 账户、来电弹系统来电界面。无 root 时回退 APP 内拨号。 */
+    private LinearLayout buildSystemDialerCard() {
+        boolean on = SystemDialer.enabled(this);
+        boolean registered = SystemDialer.accountRegistered(this);
+        boolean accountEnabled = SystemDialer.accountEnabled(this);
+        LinearLayout card = Ui.card(this);
+        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
+        card.addView(Ui.overline(this, "系统拨号"));
+        card.addView(Ui.label(this, "接入系统拨号", 14, Ui.TEXT, Gravity.START),
+                Ui.top(this, 5));
+        card.addView(Ui.description(this,
+                "开启后 AirSIM 作为通话账户接入系统拨号：APP 内拨号走系统"
+                + "通话界面，网关来电弹系统来电界面；系统拨号盘是否显示"
+                + " AirSIM 选卡视系统而定，本应用不再拦截系统拨号盘拨号。"
+                + "ColorOS 没有通话账户设置界面，账户启用需要 root（优先用"
+                + "系统命令启用，不行再修改系统注册表，会先备份，可还原；"
+                + "修改后会重启 telecom 服务，SIM 通话服务可能短暂中断，"
+                + "请勿在通话中操作；如未生效重启手机即可）。"
+                + "无 root 时自动回退 APP 内拨号和来电界面。"
+                + "请同时允许本应用自启动、后台运行并关闭电池优化。"
+                + "关闭开关恢复 APP 内拨号和来电界面。"),
+                Ui.top(this, 4));
+        String status;
+        int statusColor;
+        if (!on) {
+            status = "状态：未开启";
+            statusColor = Ui.WARNING;
+        } else if (accountEnabled) {
+            status = "状态：已开启，AirSIM 账户已启用，"
+                    + "APP 拨号走系统通话界面";
+            statusColor = Ui.SUCCESS;
+        } else if (registered) {
+            status = "状态：已开启，账户已注册但未启用，"
+                    + "点下方按钮用 root 启用（当前回退 APP 内拨号）";
+            statusColor = Ui.WARNING;
+        } else {
+            status = "状态：已开启，但账户注册失败"
+                    + "（当前回退 APP 内拨号）";
+            statusColor = Ui.WARNING;
+        }
+        card.addView(Ui.label(this, status, 12, statusColor, Gravity.START),
+                Ui.top(this, 6));
+        LinearLayout row = Ui.row(this);
+        TextView onBtn = Ui.secondaryButton(this, "开");
+        onBtn.setTextColor(on ? Ui.ACCENT : Ui.TEXT);
+        onBtn.setOnClickListener(ignored -> setSystemDialer(true));
+        row.addView(onBtn, Ui.weightEnd(this));
+        TextView offBtn = Ui.secondaryButton(this, "关");
+        offBtn.setTextColor(!on ? Ui.ACCENT : Ui.TEXT);
+        offBtn.setOnClickListener(ignored -> setSystemDialer(false));
+        row.addView(offBtn, Ui.weightStart(this));
+        card.addView(row, Ui.top(this, 10));
+        if (on && !accountEnabled) {
+            TextView root = Ui.primaryButton(this, "用 root 启用账户", Ui.ACCENT);
+            root.setOnClickListener(ignored -> runRootEnable());
+            card.addView(root, Ui.top(this, 8));
+        }
+        if (RootAccountEnabler.hasBackup(this)) {
+            TextView restore = Ui.secondaryButton(this, "还原 root 修改前备份");
+            restore.setOnClickListener(ignored -> runRootRestore());
+            card.addView(restore, Ui.top(this, 8));
+        }
+        // v47 root 增强（可选，默认关）：一键授予全部权限/appops
+        // 并解除后台限制，可还原；不设默认拨号、不装系统应用。
+        boolean enhanced = RootEnhancer.applied(this);
+        card.addView(Ui.description(this, "root 增强（可选）：一键授予"
+                + "麦克风/通知/全屏通知等权限与 appops，加入 Doze 白名单"
+                + "并解除后台限制，免手动授权；可一键还原。"
+                + (enhanced ? "当前：已应用。" : "当前：未应用。")),
+                Ui.top(this, 10));
+        TextView enhance = Ui.secondaryButton(this,
+                enhanced ? "还原 root 增强" : "应用 root 增强");
+        enhance.setOnClickListener(ignored -> runRootEnhance(!enhanced));
+        card.addView(enhance, Ui.top(this, 8));
+        // v43: 诊断整段不再显示在设置页，只留上面状态一行；
+        // 诊断内容全部进调试日志（连点「关于」5 次导出）。
+        DebugLog.log(this, "system-dialer", "card state on=" + on
+                + " registered=" + registered
+                + " accountEnabled=" + accountEnabled
+                + " rootBackup=" + RootAccountEnabler.hasBackup(this)
+                + " fullScreen=" + CallNotifier.canUseFullScreenIntent(this));
+        return card;
+    }
+
+    /** root 启用 managed 账户：su 弹窗授权后改注册表并重载 telecom。 */
+    private void runRootEnable() {
+        toast("正在用 root 启用账户，请在弹窗中允许");
+        RootAccountEnabler.enableAsync(this, (ok, message) -> {
+            toast(message);
+            if (dialButton != null) dialButton.setText(dialButtonLabel());
+            refreshSettings();
+        });
+    }
+
+    private void runRootEnhance(boolean apply) {
+        toast(apply ? "正在应用 root 增强，请在弹窗中允许"
+                : "正在还原 root 增强，请在弹窗中允许");
+        RootEnhancer.Callback done = (ok, message) -> {
+            toast(message);
+            refreshSettings();
+        };
+        if (apply) RootEnhancer.applyAsync(this, done);
+        else RootEnhancer.restoreAsync(this, done);
+    }
+
+    private void runRootRestore() {
+        toast("正在用 root 还原账户状态，请在弹窗中允许");
+        RootAccountEnabler.restoreAsync(this, (ok, message) -> {
+            toast(message);
+            if (dialButton != null) dialButton.setText(dialButtonLabel());
+            refreshSettings();
+        });
+    }
+
+    private String dialButtonLabel() {
+        return SystemDialer.enabled(this) && SystemDialer.accountEnabled(this)
+                ? "通过系统拨号（AirSIM）" : "通过已配对设备拨号";
+    }
+
+    private void setSystemDialer(boolean value) {
+        if (value) {
+            java.util.List<String> permissions = new java.util.ArrayList<>();
+            if (!hasPermission(Manifest.permission.MANAGE_OWN_CALLS)) {
+                permissions.add(Manifest.permission.MANAGE_OWN_CALLS);
+            }
+            if (!hasPermission(Manifest.permission.CALL_PHONE)) {
+                permissions.add(Manifest.permission.CALL_PHONE);
+            }
+            if (!hasPermission(Manifest.permission.READ_PHONE_NUMBERS)) {
+                permissions.add(Manifest.permission.READ_PHONE_NUMBERS);
+            }
+            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                permissions.add(Manifest.permission.RECORD_AUDIO);
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 31
+                    && !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)) {
+                permissions.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
+            if (!permissions.isEmpty()) {
+                requestPermissions(permissions.toArray(new String[0]), REQUEST_AUDIO);
+            }
+        }
+        boolean ok = SystemDialer.setEnabled(this, value);
+        if (value && !ok) {
+            toast("系统拒绝注册通话账户，无法接入系统拨号");
+            refreshSettings();
+        } else if (value && SystemDialer.accountEnabled(this)) {
+            toast("已开启，APP 拨号走系统通话界面");
+            refreshSettings();
+        } else if (value) {
+            // Managed account registered but disabled (ColorOS has
+            // no calling-account settings): enable it via root.
+            refreshSettings();
+            runRootEnable();
+        } else {
+            toast("已关闭系统拨号接入");
+            refreshSettings();
+        }
+        if (dialButton != null) dialButton.setText(dialButtonLabel());
     }
 
     private View permissionRow(String title, boolean granted, String detail, Runnable action) {
@@ -1754,6 +1943,24 @@ public final class MainActivity extends Activity {
             toast("请输入电话号码");
             return;
         }
+        if (SystemDialer.enabled(this) && SystemDialer.accountEnabled(this)) {
+            // System-dialer mode (li's specified behaviour): in-app
+            // dialing is disabled -- place the call through Telecom
+            // with the managed AirSIM account and let the system
+            // in-call UI own it; no app call screen is opened.
+            // Turning the toggle off restores in-app dialing below.
+            SystemDialer.recordDiag(this, "appdial", "");
+            boolean placed = SystemDialer.placeOutgoing(this, number, true);
+            if (placed) {
+                toast("已通过系统拨号");
+                return;
+            }
+            toast("系统拨号失败，已回退 APP 内拨号");
+        } else if (SystemDialer.enabled(this)) {
+            // Toggle on but account not root-enabled yet: never lose
+            // the call, fall back to in-app dialing below.
+            toast("AirSIM 账户未启用，已回退 APP 内拨号");
+        }
         dialButton.setEnabled(false);
         dialButton.setText("正在拨号…");
         String operationId = UUID.randomUUID().toString().toLowerCase();
@@ -1777,7 +1984,7 @@ public final class MainActivity extends Activity {
                 if (!finalError.isEmpty()) {
                     toast(finalError);
                     dialButton.setEnabled(true);
-                    dialButton.setText("通过已配对设备拨号");
+                    dialButton.setText(dialButtonLabel());
                     return;
                 }
                 String callId = "";
@@ -1793,7 +2000,7 @@ public final class MainActivity extends Activity {
                 if (!callId.isEmpty()) call.putExtra(CallActivity.EXTRA_CALL_ID, callId);
                 startActivity(call);
                 dialButton.setEnabled(true);
-                dialButton.setText("通过已配对设备拨号");
+                dialButton.setText(dialButtonLabel());
             });
         }, "airsim-dial").start();
     }
@@ -2117,6 +2324,52 @@ public final class MainActivity extends Activity {
         } catch (Exception ignored) {
             return "0.1.18";
         }
+    }
+
+
+    /** 连点「关于」5 次导出调试日志（v43）：2 秒内连续计数，
+     *  间隔超时重新计数；第 5 次打开系统保存对话框（SAF）。 */
+    private void onAboutTapped() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - aboutLastTapAt > 2_000) aboutTapCount = 0;
+        aboutLastTapAt = now;
+        aboutTapCount++;
+        if (aboutTapCount < 5) return;
+        aboutTapCount = 0;
+        DebugLog.log(this, "debug", "log export requested via about x5");
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_TITLE, DebugLog.exportFileName());
+        try {
+            startActivityForResult(intent, REQUEST_EXPORT_LOG);
+        } catch (RuntimeException error) {
+            DebugLog.log(this, "debug", "export picker failed", error);
+            toast("无法打开保存对话框");
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode,
+            Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_EXPORT_LOG) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            toast("已取消导出日志");
+            return;
+        }
+        Uri target = data.getData();
+        new Thread(() -> {
+            try (java.io.OutputStream out =
+                    getContentResolver().openOutputStream(target)) {
+                if (out == null) throw new java.io.IOException("no stream");
+                long bytes = DebugLog.exportTo(this, out);
+                DebugLog.log(this, "debug", "log exported bytes=" + bytes);
+                runOnUiThread(() -> toast("调试日志已导出（" + bytes + " 字节）"));
+            } catch (Exception error) {
+                DebugLog.log(this, "debug", "log export failed", error);
+                runOnUiThread(() -> toast("导出日志失败：" + error.getMessage()));
+            }
+        }, "airsim-export-log").start();
     }
 
     private void toast(String message) {

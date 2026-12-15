@@ -4,6 +4,7 @@ import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -34,6 +35,8 @@ public final class CallAudioSession {
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {};
     private Thread captureThread;
     private Thread playbackThread;
+    private int recorderSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+    private int silenceSwitches;
 
     public CallAudioSession(Context context, PcmLink link, Listener listener) {
         this.context = context.getApplicationContext();
@@ -70,27 +73,51 @@ public final class CallAudioSession {
     private void configureAudio() throws IOException {
         audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (audioManager != null) {
-            audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_VOICE_CALL,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+            int focus;
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                focus = audioManager.requestAudioFocus(new AudioFocusRequest.Builder(
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .build());
+            } else {
+                focus = audioManager.requestAudioFocus(focusListener,
+                        AudioManager.STREAM_VOICE_CALL,
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+            }
             audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
             audioManager.setSpeakerphoneOn(speaker);
+            // v47: a Telecom system-UI call can leave the global
+            // microphone mute on; capture then reads pure silence
+            // and the caller hears nothing. Clear it unless the
+            // user explicitly muted in-app.
+            boolean micMuted = audioManager.isMicrophoneMute();
+            if (micMuted && !muted) {
+                try { audioManager.setMicrophoneMute(false); }
+                catch (RuntimeException ignored) {}
+            }
+            DebugLog.log(context, "audio", "configure focus=" + focus
+                    + " mode=" + audioManager.getMode()
+                    + " micMutedBefore=" + micMuted
+                    + " micMutedAfter=" + audioManager.isMicrophoneMute()
+                    + " muted=" + muted + " speaker=" + speaker);
         }
-        int minRecord = AudioRecord.getMinBufferSize(SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int recordBuffer = Math.max(minRecord > 0 ? minRecord : FRAME_BYTES * 4, FRAME_BYTES * 4);
-        recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBuffer);
-        if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-            recorder.release();
-            recorder = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBuffer);
+        recorder = createRecorder(recorderSource);
+        if (recorder == null) {
+            int alternate = recorderSource == MediaRecorder.AudioSource.MIC
+                    ? MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    : MediaRecorder.AudioSource.MIC;
+            recorder = createRecorder(alternate);
+            if (recorder != null) recorderSource = alternate;
         }
-        if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-            recorder.release();
-            recorder = null;
-            throw new IOException("麦克风不可用");
-        }
+        if (recorder == null) throw new IOException("麦克风不可用");
         recorder.startRecording();
+        DebugLog.log(context, "audio", "recorder started source="
+                + recorderSource + " state=" + recorder.getState()
+                + " recordingState=" + recorder.getRecordingState());
 
         int minTrack = AudioTrack.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -122,16 +149,138 @@ public final class CallAudioSession {
         player.play();
     }
 
+    private AudioRecord createRecorder(int source) {
+        int minRecord = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int recordBuffer = Math.max(minRecord > 0 ? minRecord : FRAME_BYTES * 4,
+                FRAME_BYTES * 4);
+        try {
+            AudioRecord created = new AudioRecord(source, SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, recordBuffer);
+            if (created.getState() != AudioRecord.STATE_INITIALIZED) {
+                created.release();
+                return null;
+            }
+            return created;
+        } catch (RuntimeException error) {
+            DebugLog.log(context, "audio", "recorder create failed source="
+                    + source, error);
+            return null;
+        }
+    }
+
+    /** v47 silence watchdog: with a Telecom system-UI call active,
+     *  VOICE_COMMUNICATION capture can be routed/silenced by audio
+     *  policy (and vice versa). If uplink frames are all zero for
+     *  a few seconds, recreate the recorder on the other source. */
+    private boolean switchRecorderSource() {
+        // v49 cycle: VOICE_COMMUNICATION(7) -> MIC(1) ->
+        // VOICE_CALL(4, may need CAPTURE_AUDIO_OUTPUT) -> 7.
+        int alternate = recorderSource
+                == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                ? MediaRecorder.AudioSource.MIC
+                : recorderSource == MediaRecorder.AudioSource.MIC
+                        ? MediaRecorder.AudioSource.VOICE_CALL
+                        : MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+        AudioRecord created = createRecorder(alternate);
+        if (created == null) return false;
+        AudioRecord previous = recorder;
+        recorder = created;
+        recorderSource = alternate;
+        try { created.startRecording(); } catch (RuntimeException error) {
+            DebugLog.log(context, "audio", "recorder switch start failed", error);
+            return false;
+        }
+        if (previous != null) {
+            try { previous.stop(); } catch (RuntimeException ignored) {}
+            previous.release();
+        }
+        if (audioManager != null && !muted && audioManager.isMicrophoneMute()) {
+            try { audioManager.setMicrophoneMute(false); }
+            catch (RuntimeException ignored) {}
+        }
+        DebugLog.log(context, "audio", "recorder source switched to "
+                + recorderSource + " recordingState="
+                + created.getRecordingState());
+        return true;
+    }
+
     private void captureLoop() {
         byte[] frame = new byte[FRAME_BYTES];
+        long framesSent = 0;
+        long framesMuted = 0;
+        long windowFrames = 0;
+        int windowPeak = 0;
+        long windowStarted = System.currentTimeMillis();
+        long silentSince = 0;
+        int readErrors = 0;
         try {
             while (running) {
-                int count = recorder.read(frame, 0, frame.length);
-                if (count <= 0) break;
-                if (muted) continue;
-                link.writeFrame(frame, count);
+                AudioRecord current = recorder;
+                if (current == null) break;
+                int count = current.read(frame, 0, frame.length);
+                if (count <= 0) {
+                    // v47: a transient read error (route change,
+                    // focus loss) must not silently kill uplink
+                    // for the rest of the call.
+                    readErrors++;
+                    DebugLog.log(context, "audio", "uplink read error count="
+                            + count + " errors=" + readErrors);
+                    if (readErrors >= 50) break;
+                    Thread.sleep(20);
+                    continue;
+                }
+                readErrors = 0;
+                int peak = 0;
+                for (int i = 0; i + 1 < count; i += 2) {
+                    int sample = (frame[i] & 0xff) | (frame[i + 1] << 8);
+                    int magnitude = Math.abs(sample);
+                    if (magnitude > peak) peak = magnitude;
+                }
+                if (peak > windowPeak) windowPeak = peak;
+                windowFrames++;
+                long now = System.currentTimeMillis();
+                if (!muted && peak == 0) {
+                    if (silentSince == 0) silentSince = now;
+                    if (now - silentSince > 3_000 && silenceSwitches < 2) {
+                        silenceSwitches++;
+                        DebugLog.log(context, "audio",
+                                "uplink silence detected, switching source"
+                                + " attempt=" + silenceSwitches);
+                        silentSince = 0;
+                        switchRecorderSource();
+                    }
+                } else if (peak > 0) {
+                    silentSince = 0;
+                }
+                if (muted) {
+                    framesMuted++;
+                } else {
+                    link.writeFrame(frame, count);
+                    framesSent++;
+                }
+                if (now - windowStarted >= 5_000) {
+                    DebugLog.log(context, "audio", "uplink framesSent="
+                            + framesSent + " framesMuted=" + framesMuted
+                            + " windowFrames=" + windowFrames
+                            + " windowPeak=" + windowPeak
+                            + " muted=" + muted + " source=" + recorderSource
+                            + " micMuted=" + (audioManager != null
+                                    && audioManager.isMicrophoneMute())
+                            + " micForeground="
+                            + CallAudioService.micForeground()
+                            + (windowPeak == 0 && !muted
+                                    && !CallAudioService.micForeground()
+                                    ? " SILENCED-BY-OS(no mic FGS)" : ""));
+                    windowFrames = 0;
+                    windowPeak = 0;
+                    windowStarted = now;
+                }
             }
         } catch (Exception error) {
+            DebugLog.log(context, "audio", "uplink loop ended framesSent="
+                    + framesSent, error);
             if (running) listener.onError("麦克风上行中断");
         }
     }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.airsim.remote"
-    android:versionCode="25"
-    android:versionName="0.1.24">
+    android:versionCode="39"
+    android:versionName="0.1.38">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
 
@@ -16,8 +16,25 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Optional system-dialer integration (off by default in settings,
+         v40 root-enabled managed account): MANAGE_OWN_CALLS for the
+         Telecom account, CALL_PHONE so placeCall through that account
+         is accepted on all builds, BLUETOOTH_CONNECT to route call
+         audio to a Bluetooth headset. Account enablement itself is
+         done via root (su) from the settings page, no permission
+         can grant it. -->
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- getPhoneAccount on ColorOS throws SecurityException without
+         this (seen in v43 field log); requested with the toggle. -->
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <!-- v49: lets root enhancement allow background start of the
+         transparent mic trampoline activity. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:name=".RemoteApplication"
@@ -63,6 +80,15 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
 
+        <activity
+            android:name=".MicHoldActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:showWhenLocked="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".RemoteConnectionService"
             android:exported="false"
@@ -71,7 +97,19 @@
         <service
             android:name=".CallAudioService"
             android:exported="false"
-            android:foregroundServiceType="microphone|remoteMessaging" />
+            android:foregroundServiceType="microphone|phoneCall|remoteMessaging" />
+
+        <!-- Bound by Telecom for the managed AirSIM account;
+             only the OS (holding BIND_TELECOM_CONNECTION_SERVICE)
+             can bind it. -->
+        <service
+            android:name=".AirSIMConnectionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
 
         <receiver
             android:name=".CallActionReceiver"

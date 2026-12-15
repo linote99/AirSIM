@@ -82,7 +82,27 @@ public final class CallNotifier {
 
     public static void showIncoming(Context context, RemoteHost host,
                                     RemoteState.ActiveCall call) {
+        showIncoming(context, host, call, false);
+    }
+
+    /** {@code force} bypasses the system-dialer suppression; used
+     *  only when Telecom refused the incoming report and the app
+     *  page is the last resort. */
+    public static void showIncoming(Context context, RemoteHost host,
+                                    RemoteState.ActiveCall call,
+                                    boolean force) {
         if (host == null || call == null) return;
+        // v47 defense in depth: never double-pop the app incoming
+        // notification/full-screen page while the managed account
+        // is enabled and the system incoming UI owns the call.
+        if (!force && SystemDialer.active(context)) {
+            DebugLog.log(context, "incoming",
+                    "app incoming notification suppressed (system UI owns call)"
+                    + " number=" + DebugLog.mask(call.number));
+            return;
+        }
+        DebugLog.log(context, "incoming", "app incoming notification shown"
+                + " force=" + force + " number=" + DebugLog.mask(call.number));
         ensureChannels(context);
         Intent screen = relayExtras(new Intent(context, CallActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -181,6 +201,51 @@ public final class CallNotifier {
             builder.setStyle(Notification.CallStyle.forOngoingCall(person, end));
         }
         return builder.build();
+    }
+
+    /** Ongoing-call notification for system-dialer mode (v39): the
+     *  system in-call UI owns the call, so the app shows no call
+     *  screen -- this notification is the fallback control surface
+     *  (hang up, or tap to open the in-app call screen). Shares
+     *  AUDIO_ID so the audio notification replaces it once media
+     *  starts. */
+    public static void showDialing(Context context, RemoteHost host,
+                                   String number) {
+        ensureChannels(context);
+        Intent screen = new Intent(context, CallActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(CallActivity.EXTRA_HOST_ID, host.agentId)
+                .putExtra(CallActivity.EXTRA_NUMBER, number);
+        PendingIntent content = PendingIntent.getActivity(context, AUDIO_ID,
+                screen, PendingIntent.FLAG_IMMUTABLE
+                        | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder builder = new Notification.Builder(
+                context, AUDIO_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                .setContentTitle("AirSIM 通话")
+                .setContentText(number + " · 正在通过系统拨号")
+                .setContentIntent(content)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC);
+        if (Build.VERSION.SDK_INT >= 31) {
+            Person person = new Person.Builder().setName(number)
+                    .setImportant(true).build();
+            PendingIntent end = PendingIntent.getBroadcast(context,
+                    requestCode(number, 6),
+                    CallActionReceiver.intent(context, host.agentId, "",
+                            CallActionReceiver.ACTION_HANGUP),
+                    PendingIntent.FLAG_IMMUTABLE
+                            | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.setStyle(Notification.CallStyle.forOngoingCall(person, end));
+        }
+        manager(context).notify(AUDIO_ID, builder.build());
+    }
+
+    public static void clearDialing(Context context) {
+        manager(context).cancel(AUDIO_ID);
     }
 
     public static void clearAudio(Context context) {

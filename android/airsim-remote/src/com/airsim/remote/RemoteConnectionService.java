@@ -28,6 +28,7 @@ public final class RemoteConnectionService extends Service {
         } catch (RuntimeException error) {
             android.util.Log.w("AirSIMRemote", "poll service start deferred: "
                     + error.getClass().getSimpleName());
+            DebugLog.log(context, "gateway", "poll service start deferred", error);
         }
     }
 
@@ -40,11 +41,30 @@ public final class RemoteConnectionService extends Service {
         hosts = new HostStore(this);
         callHistory = new CallHistoryStore(this);
         messages = new MessageStore(this);
-        startForeground(CallNotifier.STATUS_ID,
-                statusNotification("AirSIM 正在连接", "等待已配对设备"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+        try {
+            startForeground(CallNotifier.STATUS_ID,
+                    statusNotification("AirSIM 正在连接", "等待已配对设备"),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+        } catch (RuntimeException error) {
+            DebugLog.log(this, "gateway", "poll foreground rejected, "
+                    + "trying fallback", error);
+            try {
+                startForeground(CallNotifier.STATUS_ID,
+                        statusNotification("AirSIM 正在连接", "等待已配对设备"));
+            } catch (RuntimeException fallbackError) {
+                DebugLog.logCrash(this, Thread.currentThread(), fallbackError);
+                stopSelf();
+                return;
+            }
+        }
         running = true;
-        worker.execute(this::loop);
+        worker.execute(() -> {
+            try {
+                loop();
+            } catch (Throwable error) {
+                DebugLog.logCrash(this, Thread.currentThread(), error);
+            }
+        });
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -104,6 +124,7 @@ public final class RemoteConnectionService extends Service {
                 RemoteState.publishHealth(health);
                 RemoteState.setOnline(host, "在线 · " + host.addressLine());
                 hosts.markOnline(host.agentId, "lan");
+                DebugLog.log(this, "gateway", "online lan host=" + host.displayName());
                 updateStatus("AirSIM 已连接", host.displayName() + " · 后台待机");
                 lastHealth = System.currentTimeMillis();
 
@@ -156,6 +177,7 @@ public final class RemoteConnectionService extends Service {
                 }
                 hosts.markError(host.agentId, message);
                 RemoteState.setOffline(message);
+                DebugLog.log(this, "gateway", "offline lan", error);
                 updateStatus("AirSIM 连接中断", message);
                 if (notifiedCallId != null && !notifiedCallId.isEmpty()) {
                     CallNotifier.clearIncoming(this, notifiedCallId);
@@ -179,6 +201,7 @@ public final class RemoteConnectionService extends Service {
         if (message == null || message.isBlank()) message = error.getClass().getSimpleName();
         hosts.markError(host.agentId, message);
         RemoteState.setOffline(message);
+        DebugLog.log(this, "gateway", "offline relay", error);
         updateStatus("AirSIM Relay 中断", message);
         sleep(3_000);
     }
@@ -211,9 +234,23 @@ public final class RemoteConnectionService extends Service {
             RelayApi.RelayCall call = relay.fromIncomingEvent(event);
             if (call.callUuid.isEmpty()) return;
             RemoteState.publishRelayIncoming(call, "ringing", false);
+            DebugLog.log(this, "incoming", "relay ringing number="
+                    + DebugLog.mask(call.number));
             if (!call.callId.equals(notifiedCallId)) {
                 if (!notifiedCallId.isEmpty()) CallNotifier.clearIncoming(this, notifiedCallId);
-                CallNotifier.showIncoming(this, host, RemoteState.active);
+                // Managed account enabled: Telecom shows the system
+                // incoming UI, so suppress the app's own page.
+                // Not enabled (no root yet): app UI is the fallback.
+                if (SystemDialer.reportIncoming(this, host,
+                        RemoteState.active)) {
+                    DebugLog.log(this, "incoming",
+                            "incoming UI suppressed relay (system UI owns call)");
+                } else {
+                    DebugLog.log(this, "incoming",
+                            "incoming UI shown relay (app fallback)");
+                    CallNotifier.showIncoming(this, host,
+                            RemoteState.active);
+                }
                 notifiedCallId = call.callId;
             }
             updateStatus("AirSIM Relay 来电", call.number);
@@ -226,6 +263,7 @@ public final class RemoteConnectionService extends Service {
                 CallHistoryStore history = new CallHistoryStore(this);
                 history.addEnded(current);
                 CallNotifier.clearIncoming(this, current.id);
+                SystemDialer.clearReported(current.id);
                 if (current.id.equals(notifiedCallId)) notifiedCallId = "";
                 RemoteState.publishRelayState(uuid, "ended");
                 CallAudioService.stop(this);
@@ -260,6 +298,7 @@ public final class RemoteConnectionService extends Service {
         if (active == null || active.terminal()) {
             if (!notifiedCallId.isEmpty()) {
                 CallNotifier.clearIncoming(this, notifiedCallId);
+                SystemDialer.clearReported(notifiedCallId);
                 notifiedCallId = "";
             }
             if (CallAudioService.isRunning()) CallAudioService.stop(this);
@@ -267,14 +306,26 @@ public final class RemoteConnectionService extends Service {
         }
         if (active.ringing()) {
             if (!active.id.equals(notifiedCallId)) {
+                DebugLog.log(this, "incoming", "lan ringing number="
+                        + DebugLog.mask(active.number));
                 if (!notifiedCallId.isEmpty()) {
                     CallNotifier.clearIncoming(this, notifiedCallId);
                 }
-                CallNotifier.showIncoming(this, host, active);
+                // Managed account enabled: system incoming UI owns
+                // the call; otherwise the app page is the fallback.
+                if (SystemDialer.reportIncoming(this, host, active)) {
+                    DebugLog.log(this, "incoming",
+                            "incoming UI suppressed lan (system UI owns call)");
+                } else {
+                    DebugLog.log(this, "incoming",
+                            "incoming UI shown lan (app fallback)");
+                    CallNotifier.showIncoming(this, host, active);
+                }
                 notifiedCallId = active.id;
             }
         } else if (!notifiedCallId.isEmpty()) {
             CallNotifier.clearIncoming(this, notifiedCallId);
+            SystemDialer.clearReported(notifiedCallId);
             notifiedCallId = "";
         }
     }
@@ -287,6 +338,9 @@ public final class RemoteConnectionService extends Service {
         for (int index = 0; index < incoming.length(); index++) {
             String id = incoming.optJSONObject(index).optString("delivery_id", "");
             if (!id.isEmpty()) ids.put(id);
+        }
+        if (!added.isEmpty()) {
+            DebugLog.log(this, "sms", "received count=" + added.size());
         }
         for (JSONObject message : added) {
             CallNotifier.showMessage(this, host, message);

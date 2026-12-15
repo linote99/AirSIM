@@ -171,8 +171,13 @@ public final class ConversationActivity extends Activity {
         new Thread(() -> {
             String error = "";
             try {
-                if (relay) new RelayApi(host).sendSms(host.agentId, peer, body);
-                else new AirSIMApi(host).sendSms(peer, body);
+                if (relay) {
+                    new RelayApi(host).sendSms(host.agentId, peer, body);
+                    DebugLog.log(this, "sms", "sent relay to=" + DebugLog.mask(peer));
+                } else {
+                    new AirSIMApi(host).sendSms(peer, body);
+                    DebugLog.log(this, "sms", "sent lan to=" + DebugLog.mask(peer));
+                }
             } catch (Exception failure) {
                 error = failure.getMessage() == null ? "短信发送失败" : failure.getMessage();
             }
