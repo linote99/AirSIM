@@ -10,6 +10,9 @@ import java.util.List;
 public final class RemoteHost {
     public String agentId;
     public String name;
+    /** User-set remark name; wins over the gateway-reported name and
+     *  is never overwritten by health probes. Empty = use name. */
+    public String customName;
     public String manufacturer;
     public String model;
     public String phoneNumber;
@@ -54,6 +57,7 @@ public final class RemoteHost {
     }
 
     public String displayName() {
+        if (customName != null && !customName.isBlank()) return customName;
         if (name != null && !name.isBlank()) return name;
         if (model != null && !model.isBlank()) return model;
         return "Android 设备";
@@ -64,6 +68,13 @@ public final class RemoteHost {
         if (manufacturer != null && !manufacturer.isBlank()) parts.add(manufacturer);
         if (model != null && !model.isBlank()) parts.add(model);
         return String.join(" · ", parts);
+    }
+
+    /** SIM number line for the devices/calls pages; "未识别号码" when the
+     *  gateway has not reported one (shown, not hidden). */
+    public String phoneLine() {
+        if (phoneNumber == null || phoneNumber.isBlank()) return "未识别号码";
+        return phoneNumber.trim();
     }
 
     public String addressLine() {
@@ -120,6 +131,7 @@ public final class RemoteHost {
         return new JSONObject()
                 .put("agent_id", agentId)
                 .put("name", name == null ? "" : name)
+                .put("custom_name", customName == null ? "" : customName)
                 .put("manufacturer", manufacturer == null ? "" : manufacturer)
                 .put("model", model == null ? "" : model)
                 .put("phone_number", phoneNumber == null ? "" : phoneNumber)
@@ -146,6 +158,7 @@ public final class RemoteHost {
                 value.optInt("control_port"), value.optInt("pcm_port"),
                 value.optString("secret"));
         result.name = value.optString("name", "");
+        result.customName = value.optString("custom_name", "");
         result.manufacturer = value.optString("manufacturer", "");
         result.model = value.optString("model", "");
         result.phoneNumber = value.optString("phone_number", "");

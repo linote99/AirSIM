@@ -123,7 +123,6 @@ public final class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
-        Ui.applySystemBars(this, root);
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
@@ -170,6 +169,10 @@ public final class MainActivity extends Activity {
         addNav(Page.SETTINGS, "设置", "ic_nav_settings");
         root.addView(bottomBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 72)));
+        // Keyboard inset goes on the content area, not the root, so the
+        // bottom navigation bar stays put under the keyboard instead of
+        // riding up above it (see Ui.applySystemBarsAboveBottomBar).
+        Ui.applySystemBarsAboveBottomBar(this, root, content, bottomBar);
         return root;
     }
 
@@ -590,10 +593,12 @@ public final class MainActivity extends Activity {
                     ? (relay ? "Relay 已连接" : "VoWLAN 在线")
                     : "离线");
             callsStatus.setTextColor(online ? Ui.SUCCESS : Ui.DANGER);
+            // 本机号码显示在连接卡片的地址下方；读不到显示「未识别号码」。
             callsDetail.setText(host.displayName() + "  "
                     + (relay
                     ? (host.relayUrl == null ? "Relay" : host.relayUrl)
                     : host.addressLine())
+                    + "\n本机号码 " + host.phoneLine()
                     + (RemoteState.lastError.isEmpty() ? "" : "\n" + RemoteState.lastError));
         }
         RemoteState.ActiveCall active = RemoteState.active;
@@ -1418,6 +1423,65 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** 原地编辑设备名：点铅笔后名字行变成输入框 + 保存/取消，
+     *  回车也保存。只能改备注名（留空恢复网关上报名），地址/端口/密钥不动。 */
+    private void startInlineEdit(RemoteHost host, LinearLayout top) {
+        top.removeAllViews();
+        EditText nameField = Ui.input(this, "备注名（留空用设备名）",
+                android.text.InputType.TYPE_CLASS_TEXT);
+        nameField.setText(host.customName == null ? "" : host.customName);
+        nameField.setSelection(nameField.getText().length());
+        nameField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        top.addView(nameField, Ui.weight());
+        Runnable save = () -> {
+            hosts.updateHost(host.agentId, nameField.getText().toString(),
+                    null, 0, 0);
+            hideKeyboard(nameField);
+            refreshDevices();
+            refreshHeader();
+            refreshCalls();
+            toast("已保存");
+        };
+        TextView saveButton = Ui.secondaryButton(this, "保存");
+        saveButton.setTextColor(Ui.ACCENT);
+        saveButton.setOnClickListener(ignored -> save.run());
+        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        saveParams.leftMargin = Ui.dp(this, 8);
+        top.addView(saveButton, saveParams);
+        TextView cancelButton = Ui.secondaryButton(this, "取消");
+        cancelButton.setOnClickListener(ignored -> {
+            hideKeyboard(nameField);
+            refreshDevices();
+        });
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cancelParams.leftMargin = Ui.dp(this, 8);
+        top.addView(cancelButton, cancelParams);
+        nameField.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                save.run();
+                return true;
+            }
+            return false;
+        });
+        nameField.requestFocus();
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.showSoftInput(nameField,
+                    android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    private void hideKeyboard(View view) {
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+    }
+
     private void refreshDevices() {
         if (devicesContainer == null) return;
         devicesContainer.removeAllViews();
@@ -1436,7 +1500,22 @@ public final class MainActivity extends Activity {
             LinearLayout top = Ui.row(this);
             TextView name = Ui.label(this, host.displayName(), 17, Ui.TEXT, Gravity.START);
             name.setTypeface(Typeface.DEFAULT_BOLD);
-            top.addView(name, Ui.weight());
+            top.addView(name);
+            // 编辑入口：设备名右侧的铅笔图标，点开编辑弹窗。
+            android.widget.ImageView editIcon = new android.widget.ImageView(this);
+            int editIconId = getResources().getIdentifier("ic_edit", "drawable",
+                    getPackageName());
+            if (editIconId != 0) editIcon.setImageResource(editIconId);
+            editIcon.setColorFilter(Ui.MUTED);
+            editIcon.setContentDescription("编辑设备");
+            editIcon.setPadding(Ui.dp(this, 6), Ui.dp(this, 4),
+                    Ui.dp(this, 6), Ui.dp(this, 4));
+            editIcon.setOnClickListener(ignored -> startInlineEdit(host, top));
+            LinearLayout.LayoutParams editIconParams = new LinearLayout.LayoutParams(
+                    Ui.dp(this, 32), Ui.dp(this, 28));
+            editIconParams.leftMargin = Ui.dp(this, 2);
+            top.addView(editIcon, editIconParams);
+            top.addView(new View(this), Ui.weight());
             boolean active = host.agentId.equals(activeId);
             TextView badge = Ui.label(this, active ? "当前" : "待机", 11,
                     active ? Ui.ACCENT : Ui.MUTED, Gravity.END);
@@ -1445,6 +1524,8 @@ public final class MainActivity extends Activity {
             card.addView(Ui.label(this, host.modelLine().isEmpty()
                     ? host.addressLine() : host.modelLine() + "\n" + host.addressLine(),
                     12, Ui.MUTED, Gravity.START), Ui.top(this, 4));
+            card.addView(Ui.label(this, "本机号码 " + host.phoneLine(),
+                    13, Ui.TEXT, Gravity.START), Ui.top(this, 4));
             String battery = host.batteryPercentText();
             if (battery != null) {
                 LinearLayout batteryRow = Ui.row(this);

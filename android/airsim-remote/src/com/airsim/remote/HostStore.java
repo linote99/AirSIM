@@ -111,6 +111,24 @@ public final class HostStore {
         }
     }
 
+    /** User edit from the devices page: remark name and/or address.
+     *  Pairing secret and agent id are untouched. */
+    public void updateHost(String agentId, String customName, String host,
+                           int controlPort, int pcmPort) {
+        if (agentId == null) return;
+        synchronized (LOCK) {
+            List<RemoteHost> values = hosts();
+            for (RemoteHost value : values) {
+                if (!value.agentId.equals(agentId)) continue;
+                value.customName = customName == null ? "" : customName.trim();
+                if (host != null && !host.isBlank()) value.host = host.trim();
+                if (controlPort > 0 && controlPort <= 65_535) value.controlPort = controlPort;
+                if (pcmPort > 0 && pcmPort <= 65_535) value.pcmPort = pcmPort;
+            }
+            write(values);
+        }
+    }
+
     public void markSeen(String agentId) {
         updateError(agentId, "");
     }

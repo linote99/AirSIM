@@ -715,6 +715,28 @@ public final class Ui {
         }
     }
 
+    /** Main shell variant: root is header + content + bottom navigation bar.
+     *  The keyboard inset must NOT go on the root's bottom padding, or the
+     *  navigation bar (last child) rides up above the keyboard. Instead the
+     *  root only takes the system bars, the navigation bar stays anchored at
+     *  the bottom (covered by the keyboard), and the content area gets just
+     *  enough bottom padding to end exactly at the keyboard's top edge, so
+     *  a focused input inside its ScrollView can scroll into view. */
+    public static void applySystemBarsAboveBottomBar(Activity activity, View root,
+                                                     View content, View bottomBar) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            activity.getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                int overlap = ime.bottom - bars.bottom - bottomBar.getHeight();
+                content.setPadding(0, 0, 0, Math.max(0, overlap));
+                return insets;
+            });
+        }
+    }
+
     public static void styleScrollbar(ScrollView scroll) {
         scroll.setVerticalScrollBarEnabled(false);
     }
